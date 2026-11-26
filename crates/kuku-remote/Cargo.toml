@@ -1,0 +1,20 @@
+[package]
+name = "kuku-remote"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Cross-platform KRP v1 transport, LAN discovery, RemotePhoneVmControl adapter, and 5-OS shortcut builder"
+
+[dependencies]
+kuku-core.workspace = true
+kuku-apk.workspace = true
+kuku-proto.workspace = true
+flate2.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

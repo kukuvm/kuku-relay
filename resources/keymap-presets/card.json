@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "package_name": "com.miHoYo.hkrpg",
+  "display_name": "卡牌 / 回合制（星铁/牌局）",
+  "bindings": [
+    {
+      "trigger": "KeyQ",
+      "action": { "kind": "tap", "slot": 0, "x_norm": 0.80, "y_norm": 0.84, "pressed": true }
+    },
+    {
+      "trigger": "KeyE",
+      "action": { "kind": "tap", "slot": 1, "x_norm": 0.89, "y_norm": 0.84, "pressed": true }
+    },
+    {
+      "trigger": "Space",
+      "action": { "kind": "tap", "slot": 2, "x_norm": 0.86, "y_norm": 0.65, "pressed": true }
+    },
+    {
+      "trigger": "KeyF",
+      "action": { "kind": "tap", "slot": 3, "x_norm": 0.92, "y_norm": 0.10, "pressed": true }
+    }
+  ]
+}

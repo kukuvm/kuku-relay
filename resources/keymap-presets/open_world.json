@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "package_name": "com.miHoYo.Yuanshen",
+  "display_name": "开放世界（原神/鸣潮风格）",
+  "bindings": [
+    {
+      "trigger": "KeyW/KeyA/KeyS/KeyD",
+      "action": {
+        "kind": "joystick",
+        "slot": 0,
+        "center_x_norm": 0.16,
+        "center_y_norm": 0.76,
+        "radius_norm": 0.10,
+        "dx": 0.0,
+        "dy": -1.0
+      }
+    },
+    {
+      "trigger": "MouseMove",
+      "action": {
+        "kind": "camera_look",
+        "slot": 1,
+        "anchor_x_norm": 0.68,
+        "anchor_y_norm": 0.45,
+        "sensitivity": 1.1,
+        "delta_x_norm": 0.05,
+        "delta_y_norm": 0.0
+      }
+    },
+    {
+      "trigger": "MouseLeft",
+      "action": { "kind": "tap", "slot": 2, "x_norm": 0.88, "y_norm": 0.78, "pressed": true }
+    },
+    {
+      "trigger": "KeyE",
+      "action": { "kind": "tap", "slot": 3, "x_norm": 0.79, "y_norm": 0.78, "pressed": true }
+    },
+    {
+      "trigger": "KeyQ",
+      "action": { "kind": "tap", "slot": 4, "x_norm": 0.87, "y_norm": 0.62, "pressed": true }
+    },
+    {
+      "trigger": "ShiftLeft",
+      "action": { "kind": "tap", "slot": 5, "x_norm": 0.90, "y_norm": 0.88, "pressed": true }
+    }
+  ]
+}
