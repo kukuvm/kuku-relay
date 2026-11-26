@@ -24,7 +24,7 @@ kuku-remote = { path = "crates/kuku-remote" }
 axum = { version = "0.8", features = ["ws", "multipart"] }
 ed25519-dalek = "2.2"
 flate2 = "1.1"
-reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
