@@ -1,0 +1,386 @@
+//! Binary wire codec for `KRP v1` real-time channels (`ch-input` & `ch-video`, `docs/08` §5.2–5.3).
+//!
+//! - `ch-input` opcodes `0x01..=0x08` avoid all JSON overhead on the hot input path; `0x01`
+//!   (`MultitouchBatch`) uses the exact 16-byte Little-Endian `TouchSlotRecord` layout proven in
+//!   `apps/kukuvm/src-tauri/src/frame_ws.rs`, while `0x06..=0x08` reserve native desktop pointer,
+//!   high-res scroll, and zero-lag cursor shape sync for future Windows/macOS host remote control.
+//! - `ch-video` opcode `0x10` frames carry a compact 24-byte header (`source_id`, `codec`,
+//!   `rotation_deg`, `width`, `height`, `seq`, `payload`) supporting H.264/HEVC Annex-B NALUs,
+//!   zlib-compressed RGBA, or raw RGBA.
+
+use kuku_core::TouchSlotCommand;
+use serde::{Deserialize, Serialize};
+
+use crate::KrpError;
+
+pub const OP_INPUT_MULTITOUCH: u8 = 0x01;
+pub const OP_INPUT_HID_KEY: u8 = 0x02;
+pub const OP_INPUT_NAV_ACTION: u8 = 0x03;
+pub const OP_INPUT_TEXT_COMMIT: u8 = 0x04;
+pub const OP_INPUT_GAMEPAD: u8 = 0x05;
+/// Reserved for future Windows/macOS/Linux host remote desktop (`docs/08` §5.3).
+pub const OP_INPUT_POINTER_MOUSE: u8 = 0x06;
+/// Reserved for future Windows/macOS/Linux high-resolution pixel/line scroll.
+pub const OP_INPUT_WHEEL_SCROLL: u8 = 0x07;
+/// Downstream cursor shape sync (reserved for desktop remote control).
+pub const OP_CURSOR_SHAPE_SYNC: u8 = 0x08;
+/// Downstream video frame packet (`ch-video`).
+pub const OP_VIDEO_FRAME: u8 = 0x10;
+
+pub const VIDEO_HEADER_LEN: usize = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum NavActionCode {
+    Back = 1,
+    Home = 2,
+    Recents = 3,
+    VolumeUp = 4,
+    VolumeDown = 5,
+    RotateScreen = 6,
+    WakeScreen = 7,
+    LockScreen = 8,
+}
+
+impl NavActionCode {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Back),
+            2 => Some(Self::Home),
+            3 => Some(Self::Recents),
+            4 => Some(Self::VolumeUp),
+            5 => Some(Self::VolumeDown),
+            6 => Some(Self::RotateScreen),
+            7 => Some(Self::WakeScreen),
+            8 => Some(Self::LockScreen),
+            _ => None,
+        }
+    }
+
+    pub fn to_vm_key_name(self) -> Option<&'static str> {
+        match self {
+            Self::Back => Some("GoBack"),
+            Self::Home => Some("GoHome"),
+            Self::Recents => Some("AppSwitch"),
+            Self::VolumeUp => Some("AudioVolumeUp"),
+            Self::VolumeDown => Some("AudioVolumeDown"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum VideoFrameCodec {
+    RawRgba = 1,
+    ZlibRgba = 2,
+    H264AnnexB = 3,
+    HevcAnnexB = 4,
+    Png = 5,
+}
+
+impl VideoFrameCodec {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::RawRgba),
+            2 => Some(Self::ZlibRgba),
+            3 => Some(Self::H264AnnexB),
+            4 => Some(Self::HevcAnnexB),
+            5 => Some(Self::Png),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum KrpInputPacket {
+    Multitouch {
+        normalized: bool,
+        slots: Vec<TouchSlotCommand>,
+    },
+    HidKey {
+        usb_hid_usage: u16,
+        pressed: bool,
+        modifiers: u8,
+    },
+    NavAction(NavActionCode),
+    TextCommit(String),
+    Gamepad {
+        buttons: u32,
+        lx: i16,
+        ly: i16,
+        rx: i16,
+        ry: i16,
+        lt: u16,
+        rt: u16,
+    },
+    /// Reserved desktop pointer packet (`mode`: `false` = absolute, `true` = relative delta).
+    PointerMouse {
+        relative: bool,
+        buttons: u8,
+        x_or_dx: i32,
+        y_or_dy: i32,
+    },
+    /// Reserved desktop scroll packet.
+    WheelScroll {
+        line_units: bool,
+        dx: f32,
+        dy: f32,
+    },
+}
+
+impl KrpInputPacket {
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Multitouch { normalized, slots } => {
+                let mut buf = Vec::with_capacity(1 + slots.len() * 16);
+                buf.push(OP_INPUT_MULTITOUCH);
+                let flags = u8::from(*normalized);
+                for s in slots {
+                    buf.push((s.slot & 0xff) as u8);
+                    buf.push(flags);
+                    buf.extend_from_slice(&s.pressure.to_le_bytes());
+                    buf.extend_from_slice(&s.tracking_id.to_le_bytes());
+                    buf.extend_from_slice(&s.x.to_le_bytes());
+                    buf.extend_from_slice(&s.y.to_le_bytes());
+                }
+                buf
+            }
+            Self::HidKey {
+                usb_hid_usage,
+                pressed,
+                modifiers,
+            } => {
+                let mut buf = Vec::with_capacity(5);
+                buf.push(OP_INPUT_HID_KEY);
+                buf.extend_from_slice(&usb_hid_usage.to_le_bytes());
+                buf.push(u8::from(*pressed));
+                buf.push(*modifiers);
+                buf
+            }
+            Self::NavAction(code) => vec![OP_INPUT_NAV_ACTION, *code as u8],
+            Self::TextCommit(text) => {
+                let bytes = text.as_bytes();
+                let len = bytes.len().min(u16::MAX as usize);
+                let mut buf = Vec::with_capacity(3 + len);
+                buf.push(OP_INPUT_TEXT_COMMIT);
+                buf.extend_from_slice(&(len as u16).to_le_bytes());
+                buf.extend_from_slice(&bytes[..len]);
+                buf
+            }
+            Self::Gamepad {
+                buttons,
+                lx,
+                ly,
+                rx,
+                ry,
+                lt,
+                rt,
+            } => {
+                let mut buf = Vec::with_capacity(17);
+                buf.push(OP_INPUT_GAMEPAD);
+                buf.extend_from_slice(&buttons.to_le_bytes());
+                buf.extend_from_slice(&lx.to_le_bytes());
+                buf.extend_from_slice(&ly.to_le_bytes());
+                buf.extend_from_slice(&rx.to_le_bytes());
+                buf.extend_from_slice(&ry.to_le_bytes());
+                buf.extend_from_slice(&lt.to_le_bytes());
+                buf.extend_from_slice(&rt.to_le_bytes());
+                buf
+            }
+            Self::PointerMouse {
+                relative,
+                buttons,
+                x_or_dx,
+                y_or_dy,
+            } => {
+                let mut buf = Vec::with_capacity(11);
+                buf.push(OP_INPUT_POINTER_MOUSE);
+                buf.push(u8::from(*relative));
+                buf.push(*buttons);
+                buf.extend_from_slice(&x_or_dx.to_le_bytes());
+                buf.extend_from_slice(&y_or_dy.to_le_bytes());
+                buf
+            }
+            Self::WheelScroll { line_units, dx, dy } => {
+                let mut buf = Vec::with_capacity(10);
+                buf.push(OP_INPUT_WHEEL_SCROLL);
+                buf.push(u8::from(*line_units));
+                buf.extend_from_slice(&dx.to_le_bytes());
+                buf.extend_from_slice(&dy.to_le_bytes());
+                buf
+            }
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, KrpError> {
+        let Some((&opcode, rest)) = bytes.split_first() else {
+            return Err(KrpError::InvalidWirePacket("empty input packet".into()));
+        };
+        match opcode {
+            OP_INPUT_MULTITOUCH => {
+                if rest.len() % 16 != 0 {
+                    return Err(KrpError::InvalidWirePacket(
+                        "multitouch payload length is not a multiple of 16 bytes".into(),
+                    ));
+                }
+                let mut normalized = false;
+                let mut slots = Vec::with_capacity(rest.len() / 16);
+                for rec in rest.chunks_exact(16) {
+                    let slot = u32::from(rec[0]);
+                    if (rec[1] & 0x01) != 0 {
+                        normalized = true;
+                    }
+                    let pressure = u16::from_le_bytes([rec[2], rec[3]]);
+                    let tracking_id = i32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+                    let x = u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
+                    let y = u32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]);
+                    slots.push(TouchSlotCommand {
+                        slot,
+                        tracking_id,
+                        x,
+                        y,
+                        pressure,
+                    });
+                }
+                Ok(Self::Multitouch { normalized, slots })
+            }
+            OP_INPUT_HID_KEY => {
+                if rest.len() < 4 {
+                    return Err(KrpError::InvalidWirePacket("truncated HID key packet".into()));
+                }
+                Ok(Self::HidKey {
+                    usb_hid_usage: u16::from_le_bytes([rest[0], rest[1]]),
+                    pressed: rest[2] != 0,
+                    modifiers: rest[3],
+                })
+            }
+            OP_INPUT_NAV_ACTION => {
+                let raw = *rest
+                    .first()
+                    .ok_or_else(|| KrpError::InvalidWirePacket("missing nav action code".into()))?;
+                let code = NavActionCode::from_u8(raw).ok_or_else(|| {
+                    KrpError::InvalidWirePacket(format!("unknown nav action code {raw}"))
+                })?;
+                Ok(Self::NavAction(code))
+            }
+            OP_INPUT_TEXT_COMMIT => {
+                if rest.len() < 2 {
+                    return Err(KrpError::InvalidWirePacket("truncated text commit header".into()));
+                }
+                let len = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+                if rest.len() < 2 + len {
+                    return Err(KrpError::InvalidWirePacket("truncated text commit body".into()));
+                }
+                let text = std::str::from_utf8(&rest[2..2 + len])
+                    .map_err(|_| KrpError::InvalidWirePacket("invalid UTF-8 in text commit".into()))?
+                    .to_owned();
+                Ok(Self::TextCommit(text))
+            }
+            OP_INPUT_GAMEPAD => {
+                if rest.len() < 16 {
+                    return Err(KrpError::InvalidWirePacket("truncated gamepad packet".into()));
+                }
+                Ok(Self::Gamepad {
+                    buttons: u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]),
+                    lx: i16::from_le_bytes([rest[4], rest[5]]),
+                    ly: i16::from_le_bytes([rest[6], rest[7]]),
+                    rx: i16::from_le_bytes([rest[8], rest[9]]),
+                    ry: i16::from_le_bytes([rest[10], rest[11]]),
+                    lt: u16::from_le_bytes([rest[12], rest[13]]),
+                    rt: u16::from_le_bytes([rest[14], rest[15]]),
+                })
+            }
+            OP_INPUT_POINTER_MOUSE => {
+                if rest.len() < 10 {
+                    return Err(KrpError::InvalidWirePacket("truncated pointer packet".into()));
+                }
+                Ok(Self::PointerMouse {
+                    relative: rest[0] != 0,
+                    buttons: rest[1],
+                    x_or_dx: i32::from_le_bytes([rest[2], rest[3], rest[4], rest[5]]),
+                    y_or_dy: i32::from_le_bytes([rest[6], rest[7], rest[8], rest[9]]),
+                })
+            }
+            OP_INPUT_WHEEL_SCROLL => {
+                if rest.len() < 9 {
+                    return Err(KrpError::InvalidWirePacket("truncated wheel packet".into()));
+                }
+                Ok(Self::WheelScroll {
+                    line_units: rest[0] != 0,
+                    dx: f32::from_le_bytes([rest[1], rest[2], rest[3], rest[4]]),
+                    dy: f32::from_le_bytes([rest[5], rest[6], rest[7], rest[8]]),
+                })
+            }
+            other => Err(KrpError::InvalidWirePacket(format!(
+                "unsupported input opcode 0x{other:02x}"
+            ))),
+        }
+    }
+}
+
+/// Decoded header of a `ch-video` frame (`OP_VIDEO_FRAME = 0x10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoFrameHeader {
+    pub codec: VideoFrameCodec,
+    pub keyframe: bool,
+    pub yuv444: bool,
+    pub source_id: u16,
+    pub rotation_deg: u16,
+    pub width: u32,
+    pub height: u32,
+    pub seq: u32,
+    pub payload_len: u32,
+}
+
+impl VideoFrameHeader {
+    pub fn encode_with_payload(&self, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(VIDEO_HEADER_LEN + payload.len());
+        out.push(OP_VIDEO_FRAME);
+        out.push(self.codec as u8);
+        let flags = u8::from(self.keyframe) | (u8::from(self.yuv444) << 1);
+        out.push(flags);
+        out.push(0); // reserved
+        out.extend_from_slice(&self.source_id.to_le_bytes());
+        out.extend_from_slice(&self.rotation_deg.to_le_bytes());
+        out.extend_from_slice(&self.width.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&self.seq.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    pub fn decode_packet(packet: &[u8]) -> Result<(Self, &[u8]), KrpError> {
+        if packet.len() < VIDEO_HEADER_LEN || packet[0] != OP_VIDEO_FRAME {
+            return Err(KrpError::InvalidWirePacket("invalid video frame header".into()));
+        }
+        let codec = VideoFrameCodec::from_u8(packet[1])
+            .ok_or_else(|| KrpError::InvalidWirePacket(format!("unknown codec {}", packet[1])))?;
+        let flags = packet[2];
+        let source_id = u16::from_le_bytes([packet[4], packet[5]]);
+        let rotation_deg = u16::from_le_bytes([packet[6], packet[7]]);
+        let width = u32::from_le_bytes([packet[8], packet[9], packet[10], packet[11]]);
+        let height = u32::from_le_bytes([packet[12], packet[13], packet[14], packet[15]]);
+        let seq = u32::from_le_bytes([packet[16], packet[17], packet[18], packet[19]]);
+        let payload_len = u32::from_le_bytes([packet[20], packet[21], packet[22], packet[23]]);
+        let body = &packet[VIDEO_HEADER_LEN..];
+        if body.len() < payload_len as usize {
+            return Err(KrpError::InvalidWirePacket("truncated video frame payload".into()));
+        }
+        Ok((
+            Self {
+                codec,
+                keyframe: (flags & 0x01) != 0,
+                yuv444: (flags & 0x02) != 0,
+                source_id,
+                rotation_deg,
+                width,
+                height,
+                seq,
+                payload_len,
+            },
+            &body[..payload_len as usize],
+        ))
+    }
+}

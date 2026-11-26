@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "package_name": "com.tencent.tmgp.pubgmhd",
+  "display_name": "FPS 通用（WASD + 射击）",
+  "bindings": [
+    {
+      "trigger": "KeyW/KeyA/KeyS/KeyD",
+      "action": {
+        "kind": "joystick",
+        "slot": 0,
+        "center_x_norm": 0.16,
+        "center_y_norm": 0.76,
+        "radius_norm": 0.10,
+        "dx": 0.0,
+        "dy": -1.0
+      }
+    },
+    {
+      "trigger": "MouseMove",
+      "action": {
+        "kind": "camera_look",
+        "slot": 1,
+        "anchor_x_norm": 0.70,
+        "anchor_y_norm": 0.45,
+        "sensitivity": 1.2,
+        "delta_x_norm": 0.05,
+        "delta_y_norm": 0.0
+      }
+    },
+    {
+      "trigger": "MouseLeft",
+      "action": { "kind": "rapid_tap", "slot": 2, "x_norm": 0.86, "y_norm": 0.72, "rate_hz": 10 }
+    },
+    {
+      "trigger": "ShiftLeft",
+      "action": {
+        "kind": "swipe",
+        "slot": 3,
+        "start_x_norm": 0.16,
+        "start_y_norm": 0.70,
+        "end_x_norm": 0.16,
+        "end_y_norm": 0.45,
+        "duration_ms": 180
+      }
+    },
+    {
+      "trigger": "KeyR",
+      "action": { "kind": "tap", "slot": 4, "x_norm": 0.78, "y_norm": 0.88, "pressed": true }
+    }
+  ]
+}

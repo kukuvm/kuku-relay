@@ -1,0 +1,15 @@
+[package]
+name = "kuku-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "KuKu Remote Protocol (KRP v1): dynamic EntitlementPolicy, target capabilities, wire codecs, and URI launch contracts"
+
+[dependencies]
+ed25519-dalek.workspace = true
+kuku-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

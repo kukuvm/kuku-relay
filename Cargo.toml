@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/kuku-core",
+    "crates/kuku-apk",
+    "crates/kuku-proto",
+    "crates/kuku-remote",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Mxucc <128977511+Mxucc@users.noreply.github.com>"]
+rust-version = "1.85"
+
+[workspace.dependencies]
+kuku-core = { path = "crates/kuku-core" }
+kuku-apk = { path = "crates/kuku-apk" }
+kuku-proto = { path = "crates/kuku-proto" }
+kuku-remote = { path = "crates/kuku-remote" }
+
+axum = { version = "0.8", features = ["ws", "multipart"] }
+ed25519-dalek = "2.2"
+flate2 = "1.1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["process", "io-util", "net", "sync", "time", "rt", "rt-multi-thread", "macros", "signal"] }
+tracing = "0.1"
+uuid = { version = "1.13", features = ["v4", "serde"] }
+
+[package]
+name = "kuku-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Single-binary Rust relay server for KuKu Remote (Official Ed25519 Edge & Isolated Self-Hosted)"
+
+[dependencies]
+axum.workspace = true
+ed25519-dalek.workspace = true
+kuku-proto.workspace = true
+kuku-remote.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true

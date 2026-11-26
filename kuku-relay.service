@@ -1,0 +1,17 @@
+[Unit]
+Description=KuKu Remote Relay Single Rust Binary (Official Ed25519 Edge or Isolated Self-Hosted)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kuku
+Group=kuku
+EnvironmentFile=/etc/kuku/kuku-relay.env
+ExecStart=/usr/local/bin/kuku-relay --bind 0.0.0.0:17690
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

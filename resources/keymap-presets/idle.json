@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "package_name": "com.kukuvm.idle",
+  "display_name": "挂机刷本（点击循环）",
+  "bindings": [
+    {
+      "trigger": "KeyF",
+      "action": { "kind": "auto_click", "slot": 0, "x_norm": 0.50, "y_norm": 0.62, "interval_ms": 1500 }
+    },
+    {
+      "trigger": "KeyG",
+      "action": { "kind": "rapid_tap", "slot": 1, "x_norm": 0.50, "y_norm": 0.86, "rate_hz": 4 }
+    },
+    {
+      "trigger": "KeyH",
+      "action": { "kind": "tap", "slot": 2, "x_norm": 0.50, "y_norm": 0.50, "pressed": true }
+    }
+  ]
+}

@@ -1,0 +1,101 @@
+name: Build & Publish kuku-relay Multi-Arch Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag / version (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-linux:
+    name: Linux x64 & ARM64 + Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Install ARM64 cross-linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: Run Rust tests
+        run: cargo test --workspace
+      - name: Build Linux x64 & ARM64 binaries
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cargo build --release --target x86_64-unknown-linux-gnu --bin kuku-relay
+          cargo build --release --target aarch64-unknown-linux-gnu --bin kuku-relay
+          cp target/x86_64-unknown-linux-gnu/release/kuku-relay out/kuku-relay-linux-x64
+          cp target/aarch64-unknown-linux-gnu/release/kuku-relay out/kuku-relay-linux-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-binaries
+          path: out/*
+
+  build-windows:
+    name: Windows x64 Binary
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows x64 binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cargo build --release --target x86_64-pc-windows-msvc --bin kuku-relay
+          cp target/x86_64-pc-windows-msvc/release/kuku-relay.exe out/kuku-relay-windows-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-binary
+          path: out/*
+
+  publish-release:
+    name: Publish kuku-relay Release
+    needs: [test-and-linux, build-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Flatten & checksum binaries
+        run: |
+          set -euo pipefail
+          mkdir -p release-files
+          find artifacts -type f -exec mv {} release-files/ \;
+          (cd release-files && sha256sum * > SHA256SUMS.txt)
+          ls -lh release-files/
+      - name: Determine tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.release_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: "kuku-relay ${{ steps.tag.outputs.tag }}"
+          generate_release_notes: true
+          files: release-files/*

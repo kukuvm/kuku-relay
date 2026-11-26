@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "package_name": "com.tencent.tmgp.sgame",
+  "display_name": "MOBA 通用（WASD + 技能）",
+  "bindings": [
+    {
+      "trigger": "KeyW/KeyA/KeyS/KeyD",
+      "action": {
+        "kind": "joystick",
+        "slot": 0,
+        "center_x_norm": 0.16,
+        "center_y_norm": 0.76,
+        "radius_norm": 0.10,
+        "dx": 0.0,
+        "dy": -1.0
+      }
+    },
+    {
+      "trigger": "MouseRight",
+      "action": {
+        "kind": "camera_look",
+        "slot": 1,
+        "anchor_x_norm": 0.72,
+        "anchor_y_norm": 0.50,
+        "sensitivity": 1.0,
+        "delta_x_norm": 0.04,
+        "delta_y_norm": 0.0
+      }
+    },
+    {
+      "trigger": "KeyQ",
+      "action": {
+        "kind": "aimed_skill",
+        "slot": 2,
+        "origin_x_norm": 0.76,
+        "origin_y_norm": 0.84,
+        "range_norm": 0.10,
+        "aim_dx": 0.5,
+        "aim_dy": -0.5,
+        "active": true
+      }
+    },
+    {
+      "trigger": "KeyE",
+      "action": {
+        "kind": "aimed_skill",
+        "slot": 3,
+        "origin_x_norm": 0.82,
+        "origin_y_norm": 0.72,
+        "range_norm": 0.10,
+        "aim_dx": 0.5,
+        "aim_dy": -0.5,
+        "active": true
+      }
+    },
+    {
+      "trigger": "KeyR",
+      "action": {
+        "kind": "aimed_skill",
+        "slot": 4,
+        "origin_x_norm": 0.89,
+        "origin_y_norm": 0.62,
+        "range_norm": 0.10,
+        "aim_dx": 0.5,
+        "aim_dy": -0.5,
+        "active": true
+      }
+    },
+    {
+      "trigger": "Space",
+      "action": { "kind": "tap", "slot": 5, "x_norm": 0.88, "y_norm": 0.86, "pressed": true }
+    }
+  ]
+}
