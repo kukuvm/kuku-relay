@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const KUKU_APP_DISPLAY_VERSION: &str = "0.1.5.0005";
+pub const KUKU_APP_DISPLAY_VERSION: &str = "0.1.6.0006";
 
 fn default_true() -> bool {
     true

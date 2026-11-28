@@ -1222,9 +1222,13 @@ impl KrpRemoteClient {
         };
         if let Some(prev_at) = stats.last_arrival {
             let gap_ms = now.saturating_duration_since(prev_at).as_secs_f64() * 1000.0;
-            if gap_ms <= 600.0 {
+            // Only measure inter-packet arrival jitter inside an active motion burst (`<= 75ms`).
+            // Larger gaps represent intentional 0 KB/s static-screen skips followed by mouse movement!
+            if gap_ms <= 75.0 && stats.last_gap_ms > 0.0 && stats.last_gap_ms <= 75.0 {
                 let diff = (gap_ms - stats.last_gap_ms).abs();
                 stats.jitter_ewma_ms = stats.jitter_ewma_ms * 0.85 + diff * 0.15;
+            } else if gap_ms > 75.0 {
+                stats.jitter_ewma_ms *= 0.85;
             }
             stats.last_gap_ms = gap_ms;
         }
