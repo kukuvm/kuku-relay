@@ -31,6 +31,92 @@ pub const UDP_PKT_CTRL_INPUT: u8 = 0x03;
 pub const UDP_PKT_VIDEO_FRAG: u8 = 0x04;
 pub const UDP_PKT_RELAY_BIND: u8 = 0x05;
 pub const UDP_PKT_RELAY_BIND_ACK: u8 = 0x06;
+pub const UDP_PKT_VIDEO_FEC_PARITY: u8 = 0x07;
+pub const UDP_PKT_VIDEO_NACK: u8 = 0x08;
+pub const UDP_PKT_VIDEO_RTX: u8 = 0x09;
+pub const UDP_PKT_EDGE_ECHO_REQ: u8 = 0x0A;
+pub const UDP_PKT_EDGE_ECHO_RESP: u8 = 0x0B;
+
+/// Reason recorded whenever [`FecSuppressionController`] toggles parity redundancy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FecSuppressionReason {
+    SafeHeadroom,
+    PacketLossDetected,
+    SustainedOveruse,
+    Reset,
+}
+
+/// Adaptive FEC suppressor: keeps parity redundancy at `0%` (`group_size = 0`) when the link has
+/// clean headroom so 100% of bitrate goes to sharp video, and activates block parity (`1/6` or `1/4`)
+/// immediately upon packet loss or sustained queueing overuse.
+#[derive(Debug, Clone)]
+pub struct FecSuppressionController {
+    group_size: u8,
+    clean_acks: u16,
+    last_reason: FecSuppressionReason,
+}
+
+impl Default for FecSuppressionController {
+    fn default() -> Self {
+        Self {
+            group_size: 0,
+            clean_acks: 0,
+            last_reason: FecSuppressionReason::SafeHeadroom,
+        }
+    }
+}
+
+impl FecSuppressionController {
+    pub fn reset(&mut self) {
+        self.group_size = 0;
+        self.clean_acks = 0;
+        self.last_reason = FecSuppressionReason::Reset;
+    }
+
+    /// Active parity block size (`0` = FEC suppressed; `4` = 25% parity; `6` = 16.7% parity).
+    pub fn active_group_size(&self) -> u8 {
+        self.group_size
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.group_size >= 2
+    }
+
+    pub fn last_reason(&self) -> FecSuppressionReason {
+        self.last_reason
+    }
+
+    pub fn on_packet_loss(&mut self, severe: bool) {
+        self.clean_acks = 0;
+        self.group_size = if severe || self.group_size == 6 { 4 } else { 6 };
+        self.last_reason = FecSuppressionReason::PacketLossDetected;
+    }
+
+    pub fn on_sustained_overuse(&mut self) {
+        self.clean_acks = 0;
+        if self.group_size == 0 {
+            self.group_size = 6;
+        }
+        self.last_reason = FecSuppressionReason::SustainedOveruse;
+    }
+
+    pub fn on_clean_delivery(&mut self) {
+        if self.group_size == 0 {
+            return;
+        }
+        self.clean_acks = self.clean_acks.saturating_add(1);
+        if self.clean_acks >= 28 {
+            self.clean_acks = 0;
+            self.group_size = match self.group_size {
+                4 => 6,
+                _ => {
+                    self.last_reason = FecSuppressionReason::SafeHeadroom;
+                    0
+                }
+            };
+        }
+    }
+}
 
 /// Conservative MTU-safe fragment payload size (`1120` bytes plaintext + `34` bytes header/tag = `1154` bytes UDP payload),
 /// avoiding IP fragmentation across PPPoE, 4G/5G GTP tunnels, and WireGuard/Tailscale links.
@@ -94,6 +180,79 @@ pub fn build_relay_bind_datagram(
     out[12..20].copy_from_slice(&seq.to_le_bytes());
     out[20..36].copy_from_slice(bind_mac);
     out
+}
+
+/// Builds a 36-byte stateless `UDP_PKT_EDGE_ECHO_REQ` datagram (`[b'K', b'U', 0x0A, 0, nonce(8B), ts_ms(8B), pad(16B)]`)
+/// for sub-50ms relay UDP reachability, RTT, and STUN-like NAT mapping discovery.
+pub fn build_edge_echo_request(nonce: u64, ts_ms: u64) -> [u8; 36] {
+    let mut out = [0u8; 36];
+    out[0..2].copy_from_slice(&KRP_UDP_MAGIC);
+    out[2] = UDP_PKT_EDGE_ECHO_REQ;
+    out[3] = 0;
+    out[4..12].copy_from_slice(&nonce.to_le_bytes());
+    out[12..20].copy_from_slice(&ts_ms.to_le_bytes());
+    out
+}
+
+/// Encodes a 28-byte non-amplifying `UDP_PKT_EDGE_ECHO_RESP` (`28 <= 36` request bytes) carrying
+/// the caller's echoed `nonce`, `ts_ms`, and externally observed `SocketAddr` (for NAT classification).
+pub fn build_edge_echo_response(req_pkt: &[u8], observed: SocketAddr) -> Option<[u8; 28]> {
+    if req_pkt.len() < 36 || req_pkt[0..2] != KRP_UDP_MAGIC || req_pkt[2] != UDP_PKT_EDGE_ECHO_REQ {
+        return None;
+    }
+    let mut out = [0u8; 28];
+    out[0..2].copy_from_slice(&KRP_UDP_MAGIC);
+    out[2] = UDP_PKT_EDGE_ECHO_RESP;
+    out[4..20].copy_from_slice(&req_pkt[4..20]); // nonce(8B) + ts_ms(8B)
+    out[20..22].copy_from_slice(&observed.port().to_le_bytes());
+    match observed.ip() {
+        std::net::IpAddr::V4(v4) => {
+            out[3] = 1;
+            let oct = v4.octets();
+            // XOR with magic constant so middleboxes/NAT ALGs never rewrite the payload IP!
+            out[22] = oct[0] ^ 0x4B;
+            out[23] = oct[1] ^ 0x55;
+            out[24] = oct[2] ^ 0xA5;
+            out[25] = oct[3] ^ 0x5A;
+        }
+        std::net::IpAddr::V6(v6) => {
+            out[3] = 2;
+            let seg = v6.octets();
+            for i in 0..6 {
+                out[22 + i] = seg[i] ^ seg[10 + i] ^ 0x5A;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Parses a 28-byte `UDP_PKT_EDGE_ECHO_RESP` matching `expected_nonce`, returning `(echoed_ts_ms, reflex_v4_addr)`.
+pub fn parse_edge_echo_response(
+    pkt: &[u8],
+    expected_nonce: u64,
+) -> Option<(u64, Option<SocketAddr>)> {
+    if pkt.len() < 28 || pkt[0..2] != KRP_UDP_MAGIC || pkt[2] != UDP_PKT_EDGE_ECHO_RESP {
+        return None;
+    }
+    let got_nonce = u64::from_le_bytes(pkt[4..12].try_into().ok()?);
+    if got_nonce != expected_nonce {
+        return None;
+    }
+    let ts_ms = u64::from_le_bytes(pkt[12..20].try_into().ok()?);
+    let port = u16::from_le_bytes([pkt[20], pkt[21]]);
+    let reflex = match pkt[3] {
+        1 if port > 0 => {
+            let ip = std::net::Ipv4Addr::new(
+                pkt[22] ^ 0x4B,
+                pkt[23] ^ 0x55,
+                pkt[24] ^ 0xA5,
+                pkt[25] ^ 0x5A,
+            );
+            Some(SocketAddr::new(std::net::IpAddr::V4(ip), port))
+        }
+        _ => None,
+    };
+    Some((ts_ms, reflex))
 }
 
 /// Generates an end-to-end 256-bit `ChaCha20-Poly1305` key whose first 8 bytes match the relay's
@@ -325,6 +484,18 @@ pub fn fragment_and_seal_video_frame(
     frame_seq: u32,
     encoded_frame: &[u8],
 ) -> Option<Vec<Vec<u8>>> {
+    fragment_and_seal_video_frame_with_fec(cipher, frame_seq, encoded_frame, 0)
+}
+
+/// Fragments `encoded_frame` into `UDP_PKT_VIDEO_FRAG` datagrams and optionally appends per-block
+/// `UDP_PKT_VIDEO_FEC_PARITY` XOR parity datagrams (`fec_group_size` in `2..=8`) so any single
+/// lost UDP packet per block is reconstructed in 0ms on the receiver without waiting for an IDR.
+pub fn fragment_and_seal_video_frame_with_fec(
+    cipher: &KrpUdpCipher,
+    frame_seq: u32,
+    encoded_frame: &[u8],
+    fec_group_size: u8,
+) -> Option<Vec<Vec<u8>>> {
     if encoded_frame.is_empty() {
         return None;
     }
@@ -333,9 +504,21 @@ pub fn fragment_and_seal_video_frame(
         return None;
     }
     let frag_total = total_chunks as u16;
-    let mut out = Vec::with_capacity(total_chunks);
-    let mut plain = Vec::with_capacity(8 + MAX_UDP_VIDEO_CHUNK);
-    for (idx, chunk) in encoded_frame.chunks(MAX_UDP_VIDEO_CHUNK).enumerate() {
+    let group_sz = if fec_group_size >= 2 && total_chunks >= 2 {
+        (fec_group_size as usize).clamp(2, 8)
+    } else {
+        0
+    };
+    let parity_count = if group_sz > 0 {
+        total_chunks.div_ceil(group_sz)
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(total_chunks + parity_count);
+    let mut plain = Vec::with_capacity(12 + MAX_UDP_VIDEO_CHUNK);
+    let raw_chunks: Vec<&[u8]> = encoded_frame.chunks(MAX_UDP_VIDEO_CHUNK).collect();
+
+    for (idx, &chunk) in raw_chunks.iter().enumerate() {
         plain.clear();
         plain.extend_from_slice(&frame_seq.to_le_bytes());
         plain.extend_from_slice(&(idx as u16).to_le_bytes());
@@ -346,19 +529,144 @@ pub fn fragment_and_seal_video_frame(
             .ok()?;
         out.push(dgram);
     }
+
+    if group_sz > 0 {
+        let mut xor_buf = [0u8; MAX_UDP_VIDEO_CHUNK];
+        let mut g_start = 0usize;
+        while g_start < total_chunks {
+            let g_end = (g_start + group_sz).min(total_chunks);
+            let g_count = g_end - g_start;
+            if g_count >= 2 {
+                let mut max_len = 0usize;
+                let mut len_xor = 0u16;
+                xor_buf.fill(0);
+                for &ch in &raw_chunks[g_start..g_end] {
+                    max_len = max_len.max(ch.len());
+                    len_xor ^= ch.len() as u16;
+                    for (dst, &src) in xor_buf[..ch.len()].iter_mut().zip(ch.iter()) {
+                        *dst ^= src;
+                    }
+                }
+                plain.clear();
+                plain.extend_from_slice(&frame_seq.to_le_bytes());
+                plain.extend_from_slice(&(g_start as u16).to_le_bytes());
+                plain.extend_from_slice(&frag_total.to_le_bytes());
+                plain.push(g_count as u8);
+                plain.push(0); // reserved
+                plain.extend_from_slice(&len_xor.to_le_bytes());
+                plain.extend_from_slice(&xor_buf[..max_len]);
+                if let Ok(parity_dgram) =
+                    cipher.seal_datagram(UDP_PKT_VIDEO_FEC_PARITY, DIR_HOST_TO_CLIENT, &plain)
+                {
+                    out.push(parity_dgram);
+                }
+            }
+            g_start = g_end;
+        }
+    }
     Some(out)
+}
+
+#[derive(Clone)]
+struct FecParityRecord {
+    group_start: u16,
+    group_count: u8,
+    len_xor: u16,
+    xor_payload: Vec<u8>,
 }
 
 struct PartialUdpFrame {
     started_at: Instant,
     frag_total: u16,
     received_count: u16,
+    fec_recovered: bool,
+    rtx_recovered: bool,
+    highest_seen_idx: u16,
+    nacked_mask: Vec<bool>,
     chunks: Vec<Option<Vec<u8>>>,
+    parities: Vec<FecParityRecord>,
 }
 
-/// Client-side zero-HOL-blocking UDP video frame reassembler.
-/// Immediately discards stale incomplete frames and signals `loss_detected = true` so the client
-/// can fire an instant 8-byte keyframe PLI without stalling newer frames.
+impl PartialUdpFrame {
+    fn collect_unrecoverable_gap_nacks(&mut self, upto_idx: u16) -> Vec<u16> {
+        let limit = (upto_idx as usize).min(self.chunks.len());
+        let mut out = Vec::new();
+        for idx in 0..limit {
+            if self.chunks[idx].is_none() && !self.nacked_mask[idx] {
+                self.nacked_mask[idx] = true;
+                out.push(idx as u16);
+                if out.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn try_apply_parity(&mut self, p: &FecParityRecord) -> bool {
+        let g_start = p.group_start as usize;
+        let g_end = g_start.saturating_add(p.group_count as usize);
+        if p.group_count < 2 || g_end > self.chunks.len() {
+            return false;
+        }
+        let mut missing_idx: Option<usize> = None;
+        let mut known_len_xor = 0u16;
+        for idx in g_start..g_end {
+            match self.chunks[idx] {
+                Some(ref data) => {
+                    known_len_xor ^= data.len() as u16;
+                }
+                None => {
+                    if missing_idx.is_some() {
+                        // >= 2 chunks still missing in this block; wait for more data chunks
+                        return false;
+                    }
+                    missing_idx = Some(idx);
+                }
+            }
+        }
+        let Some(target_idx) = missing_idx else {
+            return false; // All chunks in this block already arrived
+        };
+        let recovered_len = (p.len_xor ^ known_len_xor) as usize;
+        if recovered_len == 0
+            || recovered_len > MAX_UDP_VIDEO_CHUNK
+            || recovered_len > p.xor_payload.len()
+        {
+            return false;
+        }
+        let mut recovered = p.xor_payload.clone();
+        for idx in g_start..g_end {
+            if idx != target_idx {
+                if let Some(ref data) = self.chunks[idx] {
+                    let n = data.len().min(recovered.len());
+                    for (dst, &src) in recovered[..n].iter_mut().zip(data[..n].iter()) {
+                        *dst ^= src;
+                    }
+                }
+            }
+        }
+        recovered.truncate(recovered_len);
+        self.chunks[target_idx] = Some(recovered);
+        self.received_count += 1;
+        self.fec_recovered = true;
+        true
+    }
+}
+
+/// Outcome of feeding a video data, RTX, or parity datagram into [`UdpVideoReassembler`].
+#[derive(Debug, Default)]
+pub struct UdpReassemblyOutcome {
+    pub completed_frame: Option<Vec<u8>>,
+    pub loss_detected: bool,
+    pub fec_recovered: bool,
+    pub rtx_recovered: bool,
+    /// Selective `(frame_seq, missing_frag_indices)` NACKs to request immediate 1-KB fragment RTX.
+    pub nack_requests: Vec<(u32, Vec<u16>)>,
+}
+
+/// Client-side zero-HOL-blocking UDP video frame reassembler with 0ms block XOR parity recovery
+/// and selective 1-RTT fragment NACK/RTX retransmission.
 #[derive(Default)]
 pub struct UdpVideoReassembler {
     last_completed_seq: u32,
@@ -367,32 +675,25 @@ pub struct UdpVideoReassembler {
 
 impl UdpVideoReassembler {
     pub fn push_fragment(&mut self, plain: &[u8], now: Instant) -> (Option<Vec<u8>>, bool) {
-        if plain.len() <= 8 {
-            return (None, false);
-        }
-        let frame_seq = u32::from_le_bytes([plain[0], plain[1], plain[2], plain[3]]);
-        let frag_idx = u16::from_le_bytes([plain[4], plain[5]]);
-        let frag_total = u16::from_le_bytes([plain[6], plain[7]]);
-        let payload = &plain[8..];
+        let out = self.push_datagram(UDP_PKT_VIDEO_FRAG, plain, now);
+        (out.completed_frame, out.loss_detected)
+    }
 
-        if frag_total == 0
-            || frag_idx >= frag_total
-            || frag_total > MAX_VIDEO_FRAGS_PER_FRAME
-            || (self.last_completed_seq > 0 && frame_seq <= self.last_completed_seq)
-        {
-            return (None, false);
+    pub fn push_datagram(
+        &mut self,
+        kind: u8,
+        plain: &[u8],
+        now: Instant,
+    ) -> UdpReassemblyOutcome {
+        match kind {
+            UDP_PKT_VIDEO_FRAG => self.push_data_fragment(plain, false, now),
+            UDP_PKT_VIDEO_RTX => self.push_data_fragment(plain, true, now),
+            UDP_PKT_VIDEO_FEC_PARITY => self.push_fec_parity(plain, now),
+            _ => UdpReassemblyOutcome::default(),
         }
+    }
 
-        // Single-datagram fast path (typical 360p–720p P-frames are only 400–1100 bytes -> 1 UDP packet!)
-        if frag_total == 1 {
-            let had_older_incomplete = self.in_flight.iter().any(|(&s, _)| s < frame_seq);
-            self.in_flight.retain(|&s, f| {
-                s > frame_seq && now.saturating_duration_since(f.started_at) < Duration::from_millis(90)
-            });
-            self.last_completed_seq = frame_seq;
-            return (Some(payload.to_vec()), had_older_incomplete);
-        }
-
+    fn evict_stale(&mut self, frame_seq: u32, now: Instant) -> bool {
         let mut loss_detected = false;
         self.in_flight.retain(|&s, f| {
             let expired = now.saturating_duration_since(f.started_at) >= Duration::from_millis(95)
@@ -408,6 +709,122 @@ impl UdpVideoReassembler {
                 loss_detected = true;
             }
         }
+        loss_detected
+    }
+
+    fn finalize_if_complete(
+        &mut self,
+        frame_seq: u32,
+        mut loss_detected: bool,
+        nack_requests: Vec<(u32, Vec<u16>)>,
+    ) -> UdpReassemblyOutcome {
+        let is_done = self
+            .in_flight
+            .get(&frame_seq)
+            .is_some_and(|e| e.received_count == e.frag_total);
+        if !is_done {
+            return UdpReassemblyOutcome {
+                completed_frame: None,
+                loss_detected,
+                fec_recovered: false,
+                rtx_recovered: false,
+                nack_requests,
+            };
+        }
+        let finished = self.in_flight.remove(&frame_seq).unwrap();
+        let fec_recovered = finished.fec_recovered;
+        let rtx_recovered = finished.rtx_recovered;
+        let total_bytes: usize = finished
+            .chunks
+            .iter()
+            .map(|c| c.as_ref().map_or(0, Vec::len))
+            .sum();
+        let mut full = Vec::with_capacity(total_bytes);
+        for part in finished.chunks.into_iter().flatten() {
+            full.extend_from_slice(&part);
+        }
+        if self.in_flight.iter().any(|(&s, _)| s < frame_seq) {
+            loss_detected = true;
+            self.in_flight.retain(|&s, _| s > frame_seq);
+        }
+        self.last_completed_seq = frame_seq;
+        UdpReassemblyOutcome {
+            completed_frame: Some(full),
+            loss_detected,
+            fec_recovered,
+            rtx_recovered,
+            nack_requests,
+        }
+    }
+
+    fn push_data_fragment(
+        &mut self,
+        plain: &[u8],
+        is_rtx: bool,
+        now: Instant,
+    ) -> UdpReassemblyOutcome {
+        if plain.len() <= 8 {
+            return UdpReassemblyOutcome::default();
+        }
+        let frame_seq = u32::from_le_bytes([plain[0], plain[1], plain[2], plain[3]]);
+        let frag_idx = u16::from_le_bytes([plain[4], plain[5]]);
+        let frag_total = u16::from_le_bytes([plain[6], plain[7]]);
+        let payload = &plain[8..];
+
+        if frag_total == 0
+            || frag_idx >= frag_total
+            || frag_total > MAX_VIDEO_FRAGS_PER_FRAME
+            || (self.last_completed_seq > 0 && frame_seq <= self.last_completed_seq)
+        {
+            return UdpReassemblyOutcome::default();
+        }
+
+        // Single-datagram fast path (typical 360p–720p P-frames are 400–1100 bytes -> 1 UDP packet!)
+        if frag_total == 1 {
+            let mut nack_requests = Vec::new();
+            let prev_seq = frame_seq.wrapping_sub(1);
+            if let Some(prev_entry) = self.in_flight.get_mut(&prev_seq) {
+                if now.saturating_duration_since(prev_entry.started_at) < Duration::from_millis(55)
+                    && prev_entry.frag_total.saturating_sub(prev_entry.received_count) <= 4
+                {
+                    let missing = prev_entry.collect_unrecoverable_gap_nacks(prev_entry.frag_total);
+                    if !missing.is_empty() {
+                        nack_requests.push((prev_seq, missing));
+                    }
+                }
+            }
+            if nack_requests.is_empty() {
+                let had_older_incomplete = self.in_flight.iter().any(|(&s, _)| s < frame_seq);
+                self.in_flight.retain(|&s, f| {
+                    s > frame_seq
+                        && now.saturating_duration_since(f.started_at) < Duration::from_millis(90)
+                });
+                self.last_completed_seq = frame_seq;
+                return UdpReassemblyOutcome {
+                    completed_frame: Some(payload.to_vec()),
+                    loss_detected: had_older_incomplete,
+                    fec_recovered: false,
+                    rtx_recovered: is_rtx,
+                    nack_requests,
+                };
+            }
+        }
+
+        let loss_detected = self.evict_stale(frame_seq, now);
+        let mut nack_requests: Vec<(u32, Vec<u16>)> = Vec::new();
+        let prev_seq = frame_seq.wrapping_sub(1);
+        if !is_rtx {
+            if let Some(prev_entry) = self.in_flight.get_mut(&prev_seq) {
+                if now.saturating_duration_since(prev_entry.started_at) < Duration::from_millis(55)
+                    && prev_entry.frag_total.saturating_sub(prev_entry.received_count) <= 4
+                {
+                    let missing = prev_entry.collect_unrecoverable_gap_nacks(prev_entry.frag_total);
+                    if !missing.is_empty() {
+                        nack_requests.push((prev_seq, missing));
+                    }
+                }
+            }
+        }
 
         let entry = self
             .in_flight
@@ -416,36 +833,207 @@ impl UdpVideoReassembler {
                 started_at: now,
                 frag_total,
                 received_count: 0,
+                fec_recovered: false,
+                rtx_recovered: false,
+                highest_seen_idx: 0,
+                nacked_mask: vec![false; frag_total as usize],
                 chunks: vec![None; frag_total as usize],
+                parities: Vec::new(),
             });
         if entry.frag_total != frag_total {
             self.in_flight.remove(&frame_seq);
-            return (None, true);
+            return UdpReassemblyOutcome {
+                completed_frame: None,
+                loss_detected: true,
+                fec_recovered: false,
+                rtx_recovered: false,
+                nack_requests,
+            };
         }
         let slot = &mut entry.chunks[frag_idx as usize];
         if slot.is_none() {
             *slot = Some(payload.to_vec());
             entry.received_count += 1;
-        }
-        if entry.received_count == entry.frag_total {
-            let finished = self.in_flight.remove(&frame_seq).unwrap();
-            let total_bytes: usize = finished
-                .chunks
-                .iter()
-                .map(|c| c.as_ref().map_or(0, Vec::len))
-                .sum();
-            let mut full = Vec::with_capacity(total_bytes);
-            for part in finished.chunks.into_iter().flatten() {
-                full.extend_from_slice(&part);
+            if is_rtx {
+                entry.rtx_recovered = true;
             }
-            if self.in_flight.iter().any(|(&s, _)| s < frame_seq) {
-                loss_detected = true;
-                self.in_flight.retain(|&s, _| s > frame_seq);
+            if frag_idx > entry.highest_seen_idx {
+                entry.highest_seen_idx = frag_idx;
             }
-            self.last_completed_seq = frame_seq;
-            return (Some(full), loss_detected);
+            if !entry.parities.is_empty() && entry.received_count < entry.frag_total {
+                let stashed = entry.parities.clone();
+                for p in &stashed {
+                    let _ = entry.try_apply_parity(p);
+                }
+            }
+            // Selective gap NACK: when at least 2 slots precede `frag_idx` (tolerating 1-packet
+            // network reorder) and any earlier slot is still missing after parity application,
+            // emit a one-shot NACK immediately so 1-KB RTX arrives within 1 RTT!
+            if !is_rtx && frag_idx >= 2 && entry.received_count < entry.frag_total {
+                let gap_upto = frag_idx.saturating_sub(1);
+                let missing = entry.collect_unrecoverable_gap_nacks(gap_upto);
+                if !missing.is_empty() {
+                    nack_requests.push((frame_seq, missing));
+                }
+            }
         }
-        (None, loss_detected)
+        self.finalize_if_complete(frame_seq, loss_detected, nack_requests)
+    }
+
+    fn push_fec_parity(&mut self, plain: &[u8], now: Instant) -> UdpReassemblyOutcome {
+        if plain.len() <= 12 {
+            return UdpReassemblyOutcome::default();
+        }
+        let frame_seq = u32::from_le_bytes([plain[0], plain[1], plain[2], plain[3]]);
+        let group_start = u16::from_le_bytes([plain[4], plain[5]]);
+        let frag_total = u16::from_le_bytes([plain[6], plain[7]]);
+        let group_count = plain[8];
+        let len_xor = u16::from_le_bytes([plain[10], plain[11]]);
+        let xor_payload = &plain[12..];
+
+        if frag_total < 2
+            || frag_total > MAX_VIDEO_FRAGS_PER_FRAME
+            || group_count < 2
+            || group_count > 8
+            || group_start.saturating_add(u16::from(group_count)) > frag_total
+            || xor_payload.len() > MAX_UDP_VIDEO_CHUNK
+            || (self.last_completed_seq > 0 && frame_seq <= self.last_completed_seq)
+        {
+            return UdpReassemblyOutcome::default();
+        }
+
+        let loss_detected = self.evict_stale(frame_seq, now);
+        let entry = self
+            .in_flight
+            .entry(frame_seq)
+            .or_insert_with(|| PartialUdpFrame {
+                started_at: now,
+                frag_total,
+                received_count: 0,
+                fec_recovered: false,
+                rtx_recovered: false,
+                highest_seen_idx: 0,
+                nacked_mask: vec![false; frag_total as usize],
+                chunks: vec![None; frag_total as usize],
+                parities: Vec::new(),
+            });
+        if entry.frag_total != frag_total {
+            self.in_flight.remove(&frame_seq);
+            return UdpReassemblyOutcome {
+                completed_frame: None,
+                loss_detected: true,
+                fec_recovered: false,
+                rtx_recovered: false,
+                nack_requests: Vec::new(),
+            };
+        }
+        let rec = FecParityRecord {
+            group_start,
+            group_count,
+            len_xor,
+            xor_payload: xor_payload.to_vec(),
+        };
+        let mut nack_requests = Vec::new();
+        if !entry.try_apply_parity(&rec) {
+            if entry.parities.len() < 128 {
+                entry.parities.push(rec);
+            }
+            // Parity arrived at end of block `[group_start .. group_end]` and >= 2 chunks are still
+            // missing in that block: immediately NACK the missing slots in that block!
+            let g_end = group_start.saturating_add(u16::from(group_count));
+            let missing = entry.collect_unrecoverable_gap_nacks(g_end);
+            if !missing.is_empty() {
+                nack_requests.push((frame_seq, missing));
+            }
+        }
+        self.finalize_if_complete(frame_seq, loss_detected, nack_requests)
+    }
+}
+
+const RTX_RING_CAP: usize = 128;
+const RTX_MAX_AGE: Duration = Duration::from_millis(120);
+
+struct CachedVideoFragment {
+    frame_seq: u32,
+    frag_idx: u16,
+    sent_at: Instant,
+    plaintext: Vec<u8>,
+}
+
+/// Bounded 128-slot sent-fragment cache + token-bucket RTX bandwidth cap (`rtx_cap_bps`) and
+/// 120ms late-packet rejection guard so NACK bursts never cause a retransmission avalanche.
+struct UdpRtxSentCache {
+    ring: std::collections::VecDeque<CachedVideoFragment>,
+    cap_bytes_per_sec: f64,
+    tokens_bytes: f64,
+    last_refill: Instant,
+    pub late_rejected_count: u64,
+    pub budget_rejected_count: u64,
+}
+
+impl UdpRtxSentCache {
+    fn new(now: Instant) -> Self {
+        Self {
+            ring: std::collections::VecDeque::with_capacity(RTX_RING_CAP),
+            cap_bytes_per_sec: 128.0 * 1024.0,
+            tokens_bytes: 48.0 * 1024.0,
+            last_refill: now,
+            late_rejected_count: 0,
+            budget_rejected_count: 0,
+        }
+    }
+
+    fn set_target_bitrate_bps(&mut self, target_bps: u32) {
+        let cap = ((target_bps as f64) / 8.0 * 0.20).clamp(32.0 * 1024.0, 1.5 * 1024.0 * 1024.0);
+        self.cap_bytes_per_sec = cap;
+    }
+
+    fn record_sent_frame(&mut self, frame_seq: u32, encoded_frame: &[u8], now: Instant) {
+        let chunks: Vec<&[u8]> = encoded_frame.chunks(MAX_UDP_VIDEO_CHUNK).collect();
+        let frag_total = chunks.len() as u16;
+        if frag_total == 0 || frag_total > MAX_VIDEO_FRAGS_PER_FRAME {
+            return;
+        }
+        for (idx, &ch) in chunks.iter().enumerate() {
+            if self.ring.len() >= RTX_RING_CAP {
+                self.ring.pop_front();
+            }
+            let mut plain = Vec::with_capacity(8 + ch.len());
+            plain.extend_from_slice(&frame_seq.to_le_bytes());
+            plain.extend_from_slice(&(idx as u16).to_le_bytes());
+            plain.extend_from_slice(&frag_total.to_le_bytes());
+            plain.extend_from_slice(ch);
+            self.ring.push_back(CachedVideoFragment {
+                frame_seq,
+                frag_idx: idx as u16,
+                sent_at: now,
+                plaintext: plain,
+            });
+        }
+    }
+
+    fn fetch_for_rtx(&mut self, frame_seq: u32, frag_idx: u16, now: Instant) -> Option<Vec<u8>> {
+        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        let max_burst = (self.cap_bytes_per_sec * 0.5).max(16.0 * 1024.0);
+        self.tokens_bytes = (self.tokens_bytes + elapsed * self.cap_bytes_per_sec).min(max_burst);
+
+        let found = self
+            .ring
+            .iter()
+            .rev()
+            .find(|c| c.frame_seq == frame_seq && c.frag_idx == frag_idx)?;
+        if now.saturating_duration_since(found.sent_at) > RTX_MAX_AGE {
+            self.late_rejected_count = self.late_rejected_count.saturating_add(1);
+            return None;
+        }
+        let cost = found.plaintext.len() as f64;
+        if self.tokens_bytes < cost {
+            self.budget_rejected_count = self.budget_rejected_count.saturating_add(1);
+            return None;
+        }
+        self.tokens_bytes -= cost;
+        Some(found.plaintext.clone())
     }
 }
 
@@ -453,6 +1041,7 @@ struct HostUdpSessionSlot {
     cipher: Arc<KrpUdpCipher>,
     peer_addr: Mutex<Option<(SocketAddr, Instant)>>,
     inbound_tx: mpsc::UnboundedSender<Vec<u8>>,
+    rtx_cache: Mutex<UdpRtxSentCache>,
 }
 
 /// Shared UDP listener multiplexor bound alongside `KrpHostServer` on LAN or outbound to `kuku-relay`.
@@ -487,12 +1076,56 @@ impl HostUdpSessionHandle {
             .is_some_and(|(_, seen)| seen.elapsed() < Duration::from_secs(5))
     }
 
+    pub fn update_rtx_bitrate_bps(&self, target_bps: u32) {
+        if let Ok(mut c) = self.slot.rtx_cache.lock() {
+            c.set_target_bitrate_bps(target_bps);
+        }
+    }
+
     pub async fn try_send_video_frame(&self, frame_seq: u32, encoded: &[u8]) -> bool {
+        self.try_send_video_frame_with_fec(frame_seq, encoded, 0).await
+    }
+
+    /// Fragments, caches recent slices for 1-RTT selective RTX, optionally computes off-thread block
+    /// parity FEC, seals, and transmits a video frame.
+    pub async fn try_send_video_frame_with_fec(
+        &self,
+        frame_seq: u32,
+        encoded: &[u8],
+        fec_group_size: u8,
+    ) -> bool {
         let addr = match self.slot.peer_addr.lock().ok().and_then(|g| *g) {
             Some((a, seen)) if seen.elapsed() < Duration::from_secs(5) => a,
             _ => return false,
         };
-        let Some(dgrams) = fragment_and_seal_video_frame(&self.slot.cipher, frame_seq, encoded) else {
+        if let Ok(mut rtx) = self.slot.rtx_cache.lock() {
+            rtx.record_sent_frame(frame_seq, encoded, Instant::now());
+        }
+        // Offload multi-block parity XOR + AEAD sealing onto the dedicated blocking worker pool
+        // so large keyframes never stall the async network I/O thread.
+        let dgrams_opt = if fec_group_size >= 2 && encoded.len() > MAX_UDP_VIDEO_CHUNK * 6 {
+            let cipher_clone = Arc::clone(&self.slot.cipher);
+            let payload_owned = encoded.to_vec();
+            tokio::task::spawn_blocking(move || {
+                fragment_and_seal_video_frame_with_fec(
+                    &cipher_clone,
+                    frame_seq,
+                    &payload_owned,
+                    fec_group_size,
+                )
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            fragment_and_seal_video_frame_with_fec(
+                &self.slot.cipher,
+                frame_seq,
+                encoded,
+                fec_group_size,
+            )
+        };
+        let Some(dgrams) = dgrams_opt else {
             return false;
         };
         for dgram in dgrams {
@@ -592,6 +1225,28 @@ impl HostUdpMux {
                     UDP_PKT_CTRL_INPUT => {
                         let _ = slot.inbound_tx.send(plain);
                     }
+                    UDP_PKT_VIDEO_NACK => {
+                        if let Some((fseq, indices)) = decode_video_nack_payload(&plain) {
+                            let now = Instant::now();
+                            let mut rtx_pkts: Vec<Vec<u8>> = Vec::new();
+                            if let Ok(mut cache) = slot.rtx_cache.lock() {
+                                for idx in indices {
+                                    if let Some(frag_plain) = cache.fetch_for_rtx(fseq, idx, now) {
+                                        if let Ok(dgram) = slot.cipher.seal_datagram(
+                                            UDP_PKT_VIDEO_RTX,
+                                            DIR_HOST_TO_CLIENT,
+                                            &frag_plain,
+                                        ) {
+                                            rtx_pkts.push(dgram);
+                                        }
+                                    }
+                                }
+                            }
+                            for dgram in rtx_pkts {
+                                let _ = mux_rx.socket.send_to(&dgram, peer).await;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -609,6 +1264,7 @@ impl HostUdpMux {
             cipher,
             peer_addr: Mutex::new(None),
             inbound_tx: tx,
+            rtx_cache: Mutex::new(UdpRtxSentCache::new(Instant::now())),
         });
         if let Ok(mut map) = self.sessions.lock() {
             map.insert(sid, Arc::clone(&slot));
@@ -673,6 +1329,42 @@ pub fn seal_client_input_or_ack(cipher: &KrpUdpCipher, payload: &[u8]) -> Result
     cipher.seal_datagram(UDP_PKT_CTRL_INPUT, DIR_CLIENT_TO_HOST, payload)
 }
 
+/// Seals a compact selective fragment NACK (`[frame_seq(4B), count(1B), idx_0(2B), ...]`, max 8 indices).
+pub fn seal_client_video_nack(
+    cipher: &KrpUdpCipher,
+    frame_seq: u32,
+    missing_indices: &[u16],
+) -> Result<Vec<u8>, String> {
+    let count = missing_indices.len().min(8);
+    if count == 0 {
+        return Err("empty NACK index list".into());
+    }
+    let mut plain = Vec::with_capacity(5 + count * 2);
+    plain.extend_from_slice(&frame_seq.to_le_bytes());
+    plain.push(count as u8);
+    for &idx in &missing_indices[..count] {
+        plain.extend_from_slice(&idx.to_le_bytes());
+    }
+    cipher.seal_datagram(UDP_PKT_VIDEO_NACK, DIR_CLIENT_TO_HOST, &plain)
+}
+
+pub fn decode_video_nack_payload(plain: &[u8]) -> Option<(u32, Vec<u16>)> {
+    if plain.len() < 7 {
+        return None;
+    }
+    let frame_seq = u32::from_le_bytes([plain[0], plain[1], plain[2], plain[3]]);
+    let count = (plain[4] as usize).clamp(1, 8);
+    if plain.len() < 5 + count * 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 5 + i * 2;
+        out.push(u16::from_le_bytes([plain[off], plain[off + 1]]));
+    }
+    Some((frame_seq, out))
+}
+
 pub fn open_host_datagram(cipher: &KrpUdpCipher, packet: &[u8]) -> Option<(u8, Vec<u8>)> {
     cipher.open_datagram(DIR_HOST_TO_CLIENT, packet)
 }
@@ -719,5 +1411,129 @@ mod tests {
 
         // Exact replay is rejected by sliding anti-replay bitmap
         assert!(open_host_datagram(&client_cipher, &replay_copy).is_none());
+    }
+
+    #[test]
+    fn adaptive_fec_recovers_dropped_middle_or_trailing_fragment_in_zero_rtt_and_suppresses_when_clean() {
+        let mut fec_ctrl = FecSuppressionController::default();
+        assert_eq!(fec_ctrl.active_group_size(), 0);
+        assert_eq!(fec_ctrl.last_reason(), FecSuppressionReason::SafeHeadroom);
+
+        // Loss activates 1/6 parity, repeated/severe loss steps to 1/4 parity, clean streak suppresses back to 0!
+        fec_ctrl.on_packet_loss(false);
+        assert_eq!(fec_ctrl.active_group_size(), 6);
+        fec_ctrl.on_packet_loss(true);
+        assert_eq!(fec_ctrl.active_group_size(), 4);
+        for _ in 0..56 {
+            fec_ctrl.on_clean_delivery();
+        }
+        assert_eq!(fec_ctrl.active_group_size(), 0);
+        assert_eq!(fec_ctrl.last_reason(), FecSuppressionReason::SafeHeadroom);
+
+        // Build a 5-chunk frame with an uneven 317-byte trailing chunk (`4 * 1120 + 317 = 4797` bytes)
+        // and group_size = 4 -> Group 0 covers [0,1,2,3] (+1 parity), chunk 4 is standalone.
+        // Also test a 6-chunk frame (`5 * 1120 + 317 = 5917` bytes) with group_size = 4 where the
+        // uneven trailing chunk 5 is LOST and recovered from Group 1 [4, 5] parity!
+        let (key, _, _) = generate_udp_session_key();
+        let host_cipher = KrpUdpCipher::new(&key).unwrap();
+        let client_cipher = KrpUdpCipher::new(&key).unwrap();
+
+        let orig_frame: Vec<u8> = (0..5917).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
+        let dgrams =
+            fragment_and_seal_video_frame_with_fec(&host_cipher, 77, &orig_frame, 4).unwrap();
+        // 6 data chunks + 2 parity chunks (for [0..4] and [4..6]) = 8 datagrams
+        assert_eq!(dgrams.len(), 8);
+
+        // Drop data chunk #1 (middle of Group 0) AND data chunk #5 (uneven 317B tail of Group 1)!
+        let mut reasm = UdpVideoReassembler::default();
+        let now = Instant::now();
+        let mut recovered_frame = None;
+        let mut recovered_flag = false;
+        for (idx, dg) in dgrams.iter().enumerate() {
+            if idx == 1 || idx == 5 {
+                continue; // Simulate 25% random UDP packet loss (1 lost per parity block)
+            }
+            let (kind, plain) = open_host_datagram(&client_cipher, dg).unwrap();
+            let out = reasm.push_datagram(kind, &plain, now);
+            assert!(!out.loss_detected, "single-chunk-per-block loss must be masked by FEC");
+            if out.fec_recovered {
+                recovered_flag = true;
+            }
+            if let Some(done) = out.completed_frame {
+                recovered_frame = Some(done);
+            }
+        }
+        assert!(recovered_flag, "reassembler must report fec_recovered = true");
+        assert_eq!(
+            recovered_frame.expect("frame must complete with 2 lost chunks across 2 blocks"),
+            orig_frame
+        );
+    }
+
+    #[test]
+    fn selective_nack_and_rtx_recover_missing_fragments_and_reject_stale_retransmits() {
+        let (key, _, _) = generate_udp_session_key();
+        let host_cipher = KrpUdpCipher::new(&key).unwrap();
+        let client_cipher = KrpUdpCipher::new(&key).unwrap();
+
+        // 5-chunk video frame (~5.2 KB) sent with FEC=0 (clean-link suppressed mode)
+        let orig_frame: Vec<u8> = (0..5200).map(|i| ((i * 19 + 7) & 0xff) as u8).collect();
+        let now = Instant::now();
+        let mut rtx_cache = UdpRtxSentCache::new(now);
+        rtx_cache.record_sent_frame(12, &orig_frame, now);
+        let dgrams = fragment_and_seal_video_frame_with_fec(&host_cipher, 12, &orig_frame, 0).unwrap();
+        assert_eq!(dgrams.len(), 5);
+
+        // Drop chunk #1; deliver chunks 0, 2, 3, 4 -> chunk #3 triggers selective NACK for #1!
+        let mut reasm = UdpVideoReassembler::default();
+        let mut requested_nacks: Vec<(u32, Vec<u16>)> = Vec::new();
+        for (idx, dg) in dgrams.iter().enumerate() {
+            if idx == 1 {
+                continue;
+            }
+            let (kind, plain) = open_host_datagram(&client_cipher, dg).unwrap();
+            let out = reasm.push_datagram(kind, &plain, now);
+            assert!(out.completed_frame.is_none());
+            requested_nacks.extend(out.nack_requests);
+        }
+        assert_eq!(requested_nacks, vec![(12, vec![1])]);
+
+        // Seal NACK on client -> decode on host -> fetch from RTX cache -> seal RTX -> complete frame!
+        let nack_dgram = seal_client_video_nack(&client_cipher, 12, &[1]).unwrap();
+        let (nack_kind, nack_plain) = host_cipher.open_datagram(DIR_CLIENT_TO_HOST, &nack_dgram).unwrap();
+        assert_eq!(nack_kind, UDP_PKT_VIDEO_NACK);
+        let (nack_seq, nack_idxs) = decode_video_nack_payload(&nack_plain).unwrap();
+        assert_eq!((nack_seq, nack_idxs.as_slice()), (12, &[1u16][..]));
+
+        let rtx_plain = rtx_cache
+            .fetch_for_rtx(12, 1, now + Duration::from_millis(25))
+            .expect("fresh fragment within 120ms and budget must be served");
+        let rtx_dgram = host_cipher
+            .seal_datagram(UDP_PKT_VIDEO_RTX, DIR_HOST_TO_CLIENT, &rtx_plain)
+            .unwrap();
+        let (rtx_kind, rtx_opened) = open_host_datagram(&client_cipher, &rtx_dgram).unwrap();
+        assert_eq!(rtx_kind, UDP_PKT_VIDEO_RTX);
+        let final_out = reasm.push_datagram(rtx_kind, &rtx_opened, now + Duration::from_millis(26));
+        assert!(final_out.rtx_recovered);
+        assert_eq!(final_out.completed_frame.unwrap(), orig_frame);
+
+        // Late NACK (> 120ms) MUST be rejected without wasting retransmission bandwidth!
+        assert!(
+            rtx_cache
+                .fetch_for_rtx(12, 0, now + Duration::from_millis(150))
+                .is_none()
+        );
+        assert_eq!(rtx_cache.late_rejected_count, 1);
+
+        // Stateless Edge Echo response is strictly non-amplifying (28B <= 36B) and round-trips reflex IP:port
+        let echo_req = build_edge_echo_request(0xDEAD_BEEF_CAFE_1234, 9876);
+        assert_eq!(echo_req.len(), 36);
+        let obs: SocketAddr = "198.51.100.44:61234".parse().unwrap();
+        let echo_resp = build_edge_echo_response(&echo_req, obs).unwrap();
+        assert_eq!(echo_resp.len(), 28);
+        assert!(echo_resp.len() <= echo_req.len());
+        let (ts, parsed_obs) = parse_edge_echo_response(&echo_resp, 0xDEAD_BEEF_CAFE_1234).unwrap();
+        assert_eq!(ts, 9876);
+        assert_eq!(parsed_obs, Some(obs));
     }
 }

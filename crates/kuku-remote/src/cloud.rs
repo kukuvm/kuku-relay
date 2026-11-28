@@ -595,6 +595,7 @@ pub fn reset_network_transports() {
             g.clear();
         }
     }
+    crate::preflight::invalidate_udp_preflight_cache();
 }
 
 /// Async REST client talking to `services/kuku-cloud`.
@@ -1600,12 +1601,24 @@ async fn connect_via_relay_paths(
     };
 
     let mut exclude_ids: Vec<String> = Vec::new();
+    let mut next_standby_hint: Option<String> = None;
     let mut last_err = String::new();
-    let max_attempts = if explicit_node.is_some() { 1 } else { 2 };
+    let max_attempts = if explicit_node.is_some() { 1 } else { 3 };
     for _attempt in 0..max_attempts {
+        let pref_for_attempt = explicit_node.or(next_standby_hint.as_deref());
         let ticket = c
-            .open_relay_session_smart(tok, target_device_id, explicit_node, &rtts, &exclude_ids)
+            .open_relay_session_smart(tok, target_device_id, pref_for_attempt, &rtts, &exclude_ids)
             .await?;
+        if !ticket.standby_candidates.is_empty() {
+            next_standby_hint = ticket
+                .standby_candidates
+                .iter()
+                .find(|cand| !exclude_ids.contains(&cand.node_id))
+                .map(|cand| cand.node_id.clone());
+            cache_standby_official_relay_candidates(&c.base_url, ticket.standby_candidates.clone());
+        } else {
+            next_standby_hint = None;
+        }
         match crate::client::KrpRemoteClient::connect_via_relay_with_account(
             &ticket.controller_ws_url(),
             TransportPathKind::OfficialRelay,
@@ -1621,7 +1634,7 @@ async fn connect_via_relay_paths(
             Err(err) => {
                 last_err = err;
                 if let Some(failed_id) = ticket.relay_node_id {
-                    tracing::warn!(node_id = %failed_id, error = %last_err, "official relay node connect failed; failing over to next node");
+                    tracing::warn!(node_id = %failed_id, error = %last_err, "official relay node connect failed; failing over to next candidate");
                     exclude_ids.push(failed_id);
                 } else {
                     break;
@@ -1658,9 +1671,20 @@ pub fn peek_or_warm_official_relay_rtts(
     Vec::new()
 }
 
-/// Probes all verified Official Relay nodes in parallel (450ms budget, 120s cache) so `KuKu Cloud`
-/// can combine client-observed RTT with real-time server load (sessions / bandwidth / CPU) when
-/// assigning the optimal relay server.
+///Caches a ranked list of verified Official Relay certificates for fast zero-RTT failover.
+pub fn cache_standby_official_relay_candidates(base_url: &str, certs: Vec<OfficialRelayNodeCert>) {
+    if certs.is_empty() {
+        return;
+    }
+    let clean_base = base_url.trim().trim_end_matches('/').to_owned();
+    crate::spawn_detached("kuku-standby-relay-warm", async move {
+        warmup_nearest_official_relay_nodes(&clean_base, certs).await;
+    });
+}
+
+/// Probes all verified Official Relay nodes in parallel (450ms budget, 120s cache) using both
+/// stateless 0-RTT `UDP_PKT_EDGE_ECHO_REQ` (real UDP media path RTT + NAT discovery) and HTTP
+/// `/healthz` fallback so `KuKu Cloud` assigns the genuinely fastest media edge node.
 pub async fn probe_official_relay_rtts(
     cloud: &CloudClient,
     access_token: &str,
@@ -1682,8 +1706,11 @@ pub async fn probe_official_relay_rtts(
         }
         return Vec::new();
     }
+    let ws_urls: Vec<String> = certs.iter().map(|c| c.ws_url.clone()).collect();
+    let udp_echo_fut =
+        crate::preflight::probe_multi_edge_udp_and_nat(&ws_urls, Duration::from_millis(140));
     let mut probes = tokio::task::JoinSet::new();
-    for cert in certs {
+    for cert in certs.clone() {
         probes.spawn(async move {
             let rtt = measure_relay_rtt_ms(&cert.ws_url).await?;
             Some(RelayNodeRttProbe {
@@ -1692,15 +1719,28 @@ pub async fn probe_official_relay_rtts(
             })
         });
     }
+    let (udp_rtts, _nat_kind) = udp_echo_fut.await;
     let mut out = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(450);
+    for (url, urtt) in udp_rtts {
+        if let Some(c) = certs.iter().find(|c| c.ws_url == url) {
+            out.push(RelayNodeRttProbe {
+                node_id: c.node_id.clone(),
+                rtt_ms: urtt,
+            });
+        }
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(320);
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => break,
             res = probes.join_next() => {
                 let Some(res) = res else { break; };
                 if let Ok(Some(probe)) = res {
-                    out.push(probe);
+                    if let Some(existing) = out.iter_mut().find(|p| p.node_id == probe.node_id) {
+                        existing.rtt_ms = existing.rtt_ms.min(probe.rtt_ms);
+                    } else {
+                        out.push(probe);
+                    }
                 }
             }
         }
@@ -1840,7 +1880,7 @@ pub async fn smart_connect_mesh_node(
                 }
             }
         };
-        if has_cloud_token {
+        if has_cloud_token && crate::preflight::execute_udp_preflight().allows_wan_punch() {
             punch_pending = true;
         }
         tokio::pin!(punch_fut);
@@ -1969,7 +2009,19 @@ pub async fn smart_connect_mesh_node(
         }
         res = &mut relay_fut => {
             match res {
-                Ok(ok) => Ok(ok),
+                Ok((relay_client, relay_kind)) => {
+                    // Dual-negotiate tie-breaker: when WAN Relay finishes just ahead of an in-flight
+                    // direct P2P / hole-punch handshake, give P2P a bounded 75ms grace window to win
+                    // zero-relay bandwidth & lower RTT cleanly, disconnecting the losing tunnel.
+                    if let Ok(Ok((p2p_client, p2p_kind))) =
+                        tokio::time::timeout(Duration::from_millis(75), &mut direct_p2p_fut).await
+                    {
+                        relay_client.disconnect();
+                        Ok((p2p_client, p2p_kind))
+                    } else {
+                        Ok((relay_client, relay_kind))
+                    }
+                }
                 Err(relay_err) => match direct_p2p_fut.await {
                     Ok(ok) => Ok(ok),
                     Err(_) => Err(relay_err),
@@ -2212,21 +2264,25 @@ pub fn spawn_cloud_mesh_agent(
                                             // RustDesk `hbbs`-style multi-round NAT pinhole probe:
                                             // 3 staggered UDP bursts on a shared socket + reusable-port
                                             // TCP simultaneous-open probe covering OS 1s SYN RTO.
+                                            let allow_udp_punch =
+                                                crate::preflight::execute_udp_preflight().allows_wan_punch();
                                             for addr_str in peer_addrs.into_iter().take(8) {
                                                 if let Ok(sock_addr) = addr_str.parse::<std::net::SocketAddr>() {
                                                     if sock_addr.port() == 0 || sock_addr.ip().is_loopback() {
                                                         continue;
                                                     }
-                                                    tokio::spawn(async move {
-                                                        if let Ok(udp) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
-                                                            for delay_ms in [0u64, 60, 150] {
-                                                                if delay_ms > 0 {
-                                                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                                    if allow_udp_punch {
+                                                        tokio::spawn(async move {
+                                                            if let Ok(udp) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+                                                                for delay_ms in [0u64, 60, 150] {
+                                                                    if delay_ms > 0 {
+                                                                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                                                    }
+                                                                    let _ = udp.send_to(b"KUKU_PUNCH_V1", sock_addr).await;
                                                                 }
-                                                                let _ = udp.send_to(b"KUKU_PUNCH_V1", sock_addr).await;
                                                             }
-                                                        }
-                                                    });
+                                                        });
+                                                    }
                                                     tokio::spawn(async move {
                                                         let sock = if sock_addr.is_ipv4() {
                                                             tokio::net::TcpSocket::new_v4()
