@@ -109,7 +109,7 @@ async fn main() {
         return;
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("kuku-relay {}", env!("CARGO_PKG_VERSION"));
+        println!("kuku-relay {}", kuku_proto::KUKU_APP_DISPLAY_VERSION);
         return;
     }
     if args.iter().any(|a| a == "--keygen") {

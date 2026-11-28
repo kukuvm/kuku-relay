@@ -80,7 +80,7 @@ impl Default for RelayRuntimeOptions {
             max_bandwidth_mbps: 1000,
             cloud_heartbeat_url: None,
             cloud_heartbeat_token: None,
-            binary_version: env!("CARGO_PKG_VERSION").to_owned(),
+            binary_version: kuku_proto::KUKU_APP_DISPLAY_VERSION.to_owned(),
             initial_listen_port: 17690,
             state_file: None,
             auto_update_enabled: true,

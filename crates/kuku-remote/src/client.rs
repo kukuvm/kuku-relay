@@ -99,8 +99,8 @@ impl LatestRemoteFrameStore {
             if frame.keyframe {
                 // Keep only from the newest IDR keyframe onward so consumers never decode stale GOPs.
                 hq.clear();
-            } else if hq.len() >= 90 {
-                // Bounded safety cap: drop oldest frames if no viewer is draining.
+            } else if hq.len() >= 18 {
+                // Low-latency safety cap: never queue >300ms of stale P-frames on the client side.
                 hq.pop_front();
             }
             hq.push_back(frame);
