@@ -13,6 +13,7 @@ pub mod e2ee;
 pub mod h264_vt;
 pub mod server;
 pub mod shortcut;
+pub mod udp_fast;
 pub mod ws;
 
 pub use bridge::{RemotePhoneVmControl, SingleRemotePhoneLauncher, build_phone_shadow_vm_config};

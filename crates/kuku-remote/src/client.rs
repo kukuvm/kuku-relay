@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -51,6 +51,7 @@ pub struct EncodedH264Frame {
     pub seq: u32,
     pub rotation_deg: u16,
     pub keyframe: bool,
+    pub is_hevc: bool,
     pub annex_b: Arc<Vec<u8>>,
 }
 
@@ -147,11 +148,12 @@ impl LatestRemoteFrameStore {
             return (Vec::new(), last_seq, has_gap);
         };
         let mut out = Vec::with_capacity(20 + f.annex_b.len());
+        let pkt_flags = u32::from(f.keyframe) | (u32::from(f.is_hevc) << 1);
         out.extend_from_slice(&LIVE_H264_PACKET_MAGIC.to_le_bytes());
         out.extend_from_slice(&f.width.to_le_bytes());
         out.extend_from_slice(&f.height.to_le_bytes());
         out.extend_from_slice(&f.seq.to_le_bytes());
-        out.extend_from_slice(&u32::from(f.keyframe).to_le_bytes());
+        out.extend_from_slice(&pkt_flags.to_le_bytes());
         out.extend_from_slice(&f.annex_b);
         (out, f.seq, false)
     }
@@ -237,6 +239,10 @@ pub struct KrpRemoteClient {
     pub via_relay: bool,
     pub transport_kind: TransportPathKind,
     pub handshake_rtt_ms: u32,
+    live_rtt_ms: AtomicU32,
+    udp_active: Arc<AtomicBool>,
+    viewer_sends_acks: Arc<AtomicBool>,
+    udp_fast_tx: Option<(Arc<tokio::net::UdpSocket>, Arc<crate::udp_fast::KrpUdpCipher>)>,
     pub host_id: String,
     pub host_name: String,
     pub host_platform: String,
@@ -494,15 +500,25 @@ impl KrpRemoteClient {
         .map_err(|_| "KRP handshake timed out".to_owned())??;
         let handshake_rtt_ms = t_hello.elapsed().as_millis().min(u32::MAX as u128) as u32;
 
-        let (host_id, host_name, host_platform, policy, targets) = match welcome_msg {
+        let (host_id, host_name, host_platform, policy, targets, welcome_udp_port, welcome_udp_key) = match welcome_msg {
             KrpRpcMessage::Welcome {
                 host_id,
                 host_name,
                 host_platform,
                 policy,
                 targets,
+                udp_port,
+                udp_key_hex,
                 ..
-            } => (host_id, host_name, host_platform, policy, targets),
+            } => (
+                host_id,
+                host_name,
+                host_platform,
+                policy,
+                targets,
+                udp_port,
+                udp_key_hex,
+            ),
             KrpRpcMessage::Error { message, .. } => return Err(message),
             other => return Err(format!("unexpected handshake message: {other:?}")),
         };
@@ -619,11 +635,42 @@ impl KrpRemoteClient {
             let _ = dead_tx_w.send(true);
         });
 
+        let udp_active = Arc::new(AtomicBool::new(false));
+        let viewer_sends_acks = Arc::new(AtomicBool::new(false));
+        let mut udp_fast_tx: Option<(Arc<tokio::net::UdpSocket>, Arc<crate::udp_fast::KrpUdpCipher>)> = None;
+        if !via_relay {
+            if let (Some(uport), Some(ukey_hex)) = (welcome_udp_port.filter(|&p| p > 0), welcome_udp_key.as_deref()) {
+                if let Some((ukey, _)) = crate::udp_fast::parse_udp_session_key(ukey_hex) {
+                    if let Ok(ucipher) = crate::udp_fast::KrpUdpCipher::new(&ukey) {
+                        if let Some(peer_sock) = resolve_udp_peer_addr(endpoint, uport) {
+                            let bind_any: std::net::SocketAddr = if peer_sock.is_ipv6() {
+                                ([0u16; 8], 0).into()
+                            } else {
+                                ([0, 0, 0, 0], 0).into()
+                            };
+                            if let Ok(std_udp) = std::net::UdpSocket::bind(bind_any) {
+                                let _ = std_udp.set_nonblocking(true);
+                                if std_udp.connect(peer_sock).is_ok() {
+                                    if let Ok(tok_udp) = tokio::net::UdpSocket::from_std(std_udp) {
+                                        udp_fast_tx = Some((Arc::new(tok_udp), Arc::new(ucipher)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let client = Arc::new(Self {
             addr: endpoint.to_owned(),
             via_relay,
             transport_kind,
             handshake_rtt_ms,
+            live_rtt_ms: AtomicU32::new(handshake_rtt_ms),
+            udp_active: Arc::clone(&udp_active),
+            viewer_sends_acks: Arc::clone(&viewer_sends_acks),
+            udp_fast_tx: udp_fast_tx.clone(),
             host_id,
             host_name,
             host_platform,
@@ -639,6 +686,84 @@ impl KrpRemoteClient {
             next_req_id: AtomicU64::new(1),
             prev_rgb565: Mutex::new(None),
         });
+
+        if let Some((udp_sock, udp_cipher)) = udp_fast_tx {
+            let cli_udp = Arc::clone(&client);
+            let mut dead_rx_udp = dead_tx.subscribe();
+            let sock_probe = Arc::clone(&udp_sock);
+            let cipher_probe = Arc::clone(&udp_cipher);
+            let cli_probe = Arc::clone(&client);
+            let mut dead_rx_probe = dead_tx.subscribe();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(1600));
+                loop {
+                    tokio::select! {
+                        _ = dead_rx_probe.changed() => break,
+                        _ = ticker.tick() => {
+                            if !cli_probe.is_connected() {
+                                break;
+                            }
+                            let now_ms = session_started_at.elapsed().as_millis() as u64;
+                            if let Ok(probe) = crate::udp_fast::seal_client_probe(&cipher_probe, now_ms) {
+                                let _ = sock_probe.send(&probe).await;
+                            }
+                        }
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 2048];
+                let mut reasm = crate::udp_fast::UdpVideoReassembler::default();
+                let mut last_udp_rx = Instant::now();
+                let mut last_pli_at = Instant::now() - Duration::from_secs(2);
+                loop {
+                    tokio::select! {
+                        _ = dead_rx_udp.changed() => break,
+                        res = tokio::time::timeout(Duration::from_secs(2), udp_sock.recv(&mut buf)) => {
+                            match res {
+                                Ok(Ok(n)) if n > 0 => {
+                                    let Some((kind, plain)) = crate::udp_fast::open_host_datagram(&udp_cipher, &buf[..n]) else {
+                                        continue;
+                                    };
+                                    last_udp_rx = Instant::now();
+                                    cli_udp.udp_active.store(true, Ordering::Relaxed);
+                                    match kind {
+                                        crate::udp_fast::UDP_PKT_PROBE_ACK if plain.len() >= 8 => {
+                                            let sent_ms = u64::from_le_bytes(plain[..8].try_into().unwrap());
+                                            let cur_ms = session_started_at.elapsed().as_millis() as u64;
+                                            if cur_ms >= sent_ms {
+                                                let rtt = (cur_ms - sent_ms).clamp(1, 5000) as u32;
+                                                cli_udp.live_rtt_ms.store(rtt, Ordering::Relaxed);
+                                            }
+                                        }
+                                        crate::udp_fast::UDP_PKT_VIDEO_FRAG => {
+                                            let (full_opt, loss_detected) = reasm.push_fragment(&plain, Instant::now());
+                                            if loss_detected && last_pli_at.elapsed() >= Duration::from_millis(240) {
+                                                last_pli_at = Instant::now();
+                                                let _ = cli_udp.request_keyframe();
+                                            }
+                                            if let Some(full_pkt) = full_opt {
+                                                ingest_inbound_video_packet(&cli_udp, &full_pkt);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Ok(Err(_)) => {
+                                    cli_udp.udp_active.store(false, Ordering::Relaxed);
+                                    break;
+                                }
+                                _ => {
+                                    if last_udp_rx.elapsed() >= Duration::from_millis(4500) {
+                                        cli_udp.udp_active.store(false, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         let client_reader = Arc::clone(&client);
         let high_tx_reader = high_tx.clone();
@@ -704,46 +829,7 @@ impl KrpRemoteClient {
                                     }
                                 }
                             } else if bin.first() == Some(&OP_VIDEO_FRAME) {
-                                let t_dec = Instant::now();
-                                if let Ok((hdr, body)) = VideoFrameHeader::decode_packet(&bin) {
-                                    if hdr.codec == VideoFrameCodec::H264AnnexB {
-                                        client_reader.frames.store_h264(EncodedH264Frame {
-                                            width: hdr.width,
-                                            height: hdr.height,
-                                            seq: hdr.seq,
-                                            rotation_deg: hdr.rotation_deg,
-                                            keyframe: hdr.keyframe,
-                                            annex_b: Arc::new(body.to_vec()),
-                                        });
-                                        let ack = VideoFrameAck {
-                                            acked_seq: hdr.seq,
-                                            flags: 0,
-                                            render_delay_ms: t_dec.elapsed().as_millis().min(u16::MAX as u128) as u16,
-                                        };
-                                        let _ = high_tx_reader.send(OutboundItem::Binary(ack.encode().to_vec()));
-                                    } else if let Some(decoded) =
-                                        decode_video_packet_with_state(&bin, Some(&client_reader.prev_rgb565))
-                                    {
-                                        client_reader.frames.store(decoded);
-                                        let ack = VideoFrameAck {
-                                            acked_seq: hdr.seq,
-                                            flags: 0,
-                                            render_delay_ms: t_dec.elapsed().as_millis().min(u16::MAX as u128) as u16,
-                                        };
-                                        let _ = high_tx_reader.send(OutboundItem::Binary(ack.encode().to_vec()));
-                                    } else if matches!(
-                                        hdr.codec,
-                                        VideoFrameCodec::ZlibRgb565Delta | VideoFrameCodec::ZlibRgb565 | VideoFrameCodec::ZlibRgba
-                                    ) {
-                                        // Recover immediately from delta base mismatch or corrupt frame instead of stalling.
-                                        let ack = VideoFrameAck {
-                                            acked_seq: hdr.seq,
-                                            flags: VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
-                                            render_delay_ms: 0,
-                                        };
-                                        let _ = high_tx_reader.send(OutboundItem::Binary(ack.encode().to_vec()));
-                                    }
-                                }
+                                ingest_inbound_video_packet(&client_reader, &bin);
                             }
                         }
                         WsFrame::Text(txt) => {
@@ -840,6 +926,15 @@ impl KrpRemoteClient {
         self.connected.load(Ordering::SeqCst)
     }
 
+    pub fn live_rtt_ms(&self) -> u32 {
+        let r = self.live_rtt_ms.load(Ordering::Relaxed);
+        if r > 0 { r } else { self.handshake_rtt_ms }
+    }
+
+    pub fn is_udp_active(&self) -> bool {
+        self.udp_active.load(Ordering::Relaxed)
+    }
+
     pub fn cached_targets(&self) -> Vec<RemoteTargetSummary> {
         self.targets.read().map(|g| g.clone()).unwrap_or_default()
     }
@@ -848,13 +943,30 @@ impl KrpRemoteClient {
         self.policy.read().map(|g| g.clone()).unwrap_or_default()
     }
 
-    /// Non-blocking binary input dispatch (`< 0.05ms` hot path, priority lane ahead of file chunks).
+    fn try_send_udp_ctrl_now(&self, raw: &[u8]) -> bool {
+        if !self.udp_active.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some((ref sock, ref cipher)) = self.udp_fast_tx else {
+            return false;
+        };
+        let Ok(dgram) = crate::udp_fast::seal_client_input_or_ack(cipher, raw) else {
+            return false;
+        };
+        sock.try_send(&dgram).is_ok()
+    }
+
+    /// Non-blocking binary input dispatch (`< 0.05ms` hot path; prefers zero-HOL `KRP-UDP` when active).
     pub fn send_input_now(&self, packet: &KrpInputPacket) -> Result<(), String> {
         if !self.is_connected() {
             return Err("remote peer disconnected".into());
         }
+        let encoded = packet.encode();
+        if self.try_send_udp_ctrl_now(&encoded) {
+            return Ok(());
+        }
         self.high_tx
-            .send(OutboundItem::Binary(packet.encode()))
+            .send(OutboundItem::Binary(encoded))
             .map_err(|_| "remote send channel closed".to_owned())
     }
 
@@ -957,8 +1069,13 @@ impl KrpRemoteClient {
         if !self.is_connected() {
             return Err("remote peer disconnected".into());
         }
+        self.viewer_sends_acks.store(true, Ordering::Relaxed);
+        let raw = ack.encode_auto();
+        if self.try_send_udp_ctrl_now(&raw) {
+            return Ok(());
+        }
         self.high_tx
-            .send(OutboundItem::Binary(ack.encode().to_vec()))
+            .send(OutboundItem::Binary(raw))
             .map_err(|_| "remote send channel closed".to_owned())
     }
 
@@ -972,9 +1089,12 @@ impl KrpRemoteClient {
             acked_seq: 0,
             flags: VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
             render_delay_ms: 0,
+            ..Default::default()
         };
+        let raw = ack.encode().to_vec();
+        let _ = self.try_send_udp_ctrl_now(&raw);
         self.high_tx
-            .send(OutboundItem::Binary(ack.encode().to_vec()))
+            .send(OutboundItem::Binary(raw))
             .map_err(|_| "remote send channel closed".to_owned())
     }
 
@@ -1550,6 +1670,84 @@ impl KrpRemoteClient {
     }
 }
 
+fn resolve_udp_peer_addr(endpoint: &str, udp_port: u16) -> Option<std::net::SocketAddr> {
+    let trimmed = endpoint
+        .trim()
+        .strip_prefix("ws://")
+        .or_else(|| endpoint.trim().strip_prefix("wss://"))
+        .unwrap_or(endpoint.trim());
+    let host_port = trimmed.split('/').next().unwrap_or(trimmed);
+    if let Ok(mut sock) = host_port.parse::<std::net::SocketAddr>() {
+        sock.set_port(udp_port);
+        return Some(sock);
+    }
+    let host_only = host_port
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(host_port)
+        .trim_matches(['[', ']']);
+    let ip: std::net::IpAddr = host_only.parse().ok()?;
+    Some(std::net::SocketAddr::new(ip, udp_port))
+}
+
+fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
+    let t_dec = Instant::now();
+    let Ok((hdr, body)) = VideoFrameHeader::decode_packet(bin) else {
+        return;
+    };
+    if matches!(hdr.codec, VideoFrameCodec::H264AnnexB | VideoFrameCodec::HevcAnnexB) {
+        let is_hevc = hdr.codec == VideoFrameCodec::HevcAnnexB;
+        client.frames.store_h264(EncodedH264Frame {
+            width: hdr.width,
+            height: hdr.height,
+            seq: hdr.seq,
+            rotation_deg: hdr.rotation_deg,
+            keyframe: hdr.keyframe,
+            is_hevc,
+            annex_b: Arc::new(body.to_vec()),
+        });
+        // Only emit fallback socket-level ACKs if no WebCodecs viewer (`frame_ws`) is actively
+        // sending real post-decode ACKs (prevents premature 0ms ACKs from masking render backlog!).
+        if !client.viewer_sends_acks.load(Ordering::Relaxed) && (hdr.keyframe || hdr.seq % 2 == 0) {
+            let ack = VideoFrameAck {
+                acked_seq: hdr.seq,
+                flags: 0,
+                render_delay_ms: t_dec.elapsed().as_millis().min(u16::MAX as u128) as u16,
+                ..Default::default()
+            };
+            let raw = ack.encode().to_vec();
+            if !client.try_send_udp_ctrl_now(&raw) {
+                let _ = client.high_tx.send(OutboundItem::Binary(raw));
+            }
+        }
+    } else if let Some(decoded) = decode_video_packet_with_state(bin, Some(&client.prev_rgb565)) {
+        client.frames.store(decoded);
+        let ack = VideoFrameAck {
+            acked_seq: hdr.seq,
+            flags: 0,
+            render_delay_ms: t_dec.elapsed().as_millis().min(u16::MAX as u128) as u16,
+            ..Default::default()
+        };
+        let raw = ack.encode().to_vec();
+        if !client.try_send_udp_ctrl_now(&raw) {
+            let _ = client.high_tx.send(OutboundItem::Binary(raw));
+        }
+    } else if matches!(
+        hdr.codec,
+        VideoFrameCodec::ZlibRgb565Delta | VideoFrameCodec::ZlibRgb565 | VideoFrameCodec::ZlibRgba
+    ) {
+        let ack = VideoFrameAck {
+            acked_seq: hdr.seq,
+            flags: VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
+            render_delay_ms: 0,
+            ..Default::default()
+        };
+        let raw = ack.encode().to_vec();
+        let _ = client.try_send_udp_ctrl_now(&raw);
+        let _ = client.high_tx.send(OutboundItem::Binary(raw));
+    }
+}
+
 fn rgb565_to_rgba(rgb565: &[u8], expected_rgba_len: usize) -> Option<Vec<u8>> {
     if rgb565.len() * 2 != expected_rgba_len {
         return None;
@@ -1738,6 +1936,7 @@ mod tests {
             seq: 1,
             rotation_deg: 0,
             keyframe: true,
+            is_hevc: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
         });
         store.store_h264(EncodedH264Frame {
@@ -1746,6 +1945,7 @@ mod tests {
             seq: 2,
             rotation_deg: 0,
             keyframe: false,
+            is_hevc: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41]),
         });
         store.store_h264(EncodedH264Frame {
@@ -1754,6 +1954,7 @@ mod tests {
             seq: 3,
             rotation_deg: 0,
             keyframe: true,
+            is_hevc: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0xaa]),
         });
         store.store_h264(EncodedH264Frame {
@@ -1762,6 +1963,7 @@ mod tests {
             seq: 4,
             rotation_deg: 0,
             keyframe: false,
+            is_hevc: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 0xbb]),
         });
 

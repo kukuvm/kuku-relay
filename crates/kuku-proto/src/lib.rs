@@ -35,8 +35,8 @@ pub use wire::{
     CURSOR_SHAPE_LEN, CursorShapeKind, CursorShapeSync, KrpInputPacket, NavActionCode,
     OP_CURSOR_SHAPE_SYNC, OP_INPUT_GAMEPAD, OP_INPUT_HID_KEY, OP_INPUT_MULTITOUCH,
     OP_INPUT_NAV_ACTION, OP_INPUT_POINTER_MOUSE, OP_INPUT_TEXT_COMMIT, OP_INPUT_WHEEL_SCROLL,
-    OP_VIDEO_ACK, OP_VIDEO_FRAME, VIDEO_ACK_FLAG_REQUEST_KEYFRAME, VIDEO_ACK_LEN,
-    VIDEO_HEADER_LEN, VideoFrameAck, VideoFrameCodec, VideoFrameHeader,
+    OP_VIDEO_ACK, OP_VIDEO_FRAME, VIDEO_ACK_EXT_LEN, VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
+    VIDEO_ACK_LEN, VIDEO_HEADER_LEN, VideoFrameAck, VideoFrameCodec, VideoFrameHeader,
 };
 
 pub const KRP_PROTOCOL_VERSION: u32 = 1;
@@ -171,7 +171,9 @@ impl TargetCapabilities {
             node_kind: RemoteNodeKind::KukuVmInstance,
             media: MediaCapabilities {
                 codecs: vec![
+                    VideoFrameCodec::HevcAnnexB,
                     VideoFrameCodec::H264AnnexB,
+                    VideoFrameCodec::ZlibRgb565,
                     VideoFrameCodec::ZlibRgba,
                     VideoFrameCodec::RawRgba,
                 ],
@@ -208,7 +210,12 @@ impl TargetCapabilities {
         Self {
             node_kind: RemoteNodeKind::AndroidDevice,
             media: MediaCapabilities {
-                codecs: vec![VideoFrameCodec::H264AnnexB, VideoFrameCodec::ZlibRgba],
+                codecs: vec![
+                    VideoFrameCodec::HevcAnnexB,
+                    VideoFrameCodec::H264AnnexB,
+                    VideoFrameCodec::ZlibRgb565,
+                    VideoFrameCodec::ZlibRgba,
+                ],
                 supports_yuv444: false,
                 supports_audio_capture: true,
                 max_refresh_rate: max_hz.clamp(30, 120),
@@ -244,6 +251,7 @@ impl TargetCapabilities {
             node_kind: kind,
             media: MediaCapabilities {
                 codecs: vec![
+                    VideoFrameCodec::HevcAnnexB,
                     VideoFrameCodec::H264AnnexB,
                     VideoFrameCodec::ZlibRgb565,
                     VideoFrameCodec::ZlibRgba,
@@ -340,15 +348,19 @@ pub struct LanDiscoveryBeacon {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamQualityPreset {
-    /// Adaptive closed-loop QoS (RustDesk-style RTT + in-flight congestion control).
+    /// Adaptive closed-loop QoS (RustDesk-style goodput + RTT queueing equilibrium).
     #[default]
     Auto,
     /// Original / 1080p+ crisp text & desktop detail.
     Ultra,
     /// Balanced clarity & latency (up to 1080p / medium bitrate).
     Balanced,
-    /// Lowest latency for 4G/weak Wi-Fi (720p fast).
+    /// Smooth low-latency mode (540p–720p / ~1.0 Mbps).
     Smooth,
+    /// Low-bandwidth fast mode for weak 4G / cross-carrier relay (480p / ~450 Kbps).
+    Low,
+    /// Extreme data-saver survival mode for congested/slow networks (360p / ~180–280 Kbps).
+    UltraLow,
 }
 
 /// `ch-rpc` request envelope sent from controller to host/agent.
@@ -502,6 +514,12 @@ pub enum KrpRpcMessage {
         protocol_version: u32,
         policy: EntitlementPolicy,
         targets: Vec<RemoteTargetSummary>,
+        /// Optional companion `KRP-UDP` encrypted datagram port for zero-HOL-blocking media & input.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        udp_port: Option<u16>,
+        /// Per-session 32-byte ChaCha20-Poly1305 hex key authenticating `KRP-UDP` datagrams.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        udp_key_hex: Option<String>,
     },
     TargetsSnapshot {
         targets: Vec<RemoteTargetSummary>,
@@ -661,12 +679,26 @@ mod tests {
             acked_seq: 42,
             flags: VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
             render_delay_ms: 17,
+            ..Default::default()
         };
         let ack_raw = ack.encode();
         assert_eq!(ack_raw.len(), VIDEO_ACK_LEN);
         let ack_dec = VideoFrameAck::decode(&ack_raw).unwrap();
         assert_eq!(ack_dec, ack);
         assert!(ack_dec.requests_keyframe());
+
+        let ack_ext = VideoFrameAck {
+            acked_seq: 99,
+            flags: 0,
+            render_delay_ms: 8,
+            rx_kbps_div8: 125, // 1000 kbps
+            jitter_ms: 14,
+        };
+        let ext_raw = ack_ext.encode_auto();
+        assert_eq!(ext_raw.len(), VIDEO_ACK_EXT_LEN);
+        let ext_dec = VideoFrameAck::decode(&ext_raw).unwrap();
+        assert_eq!(ext_dec, ack_ext);
+        assert_eq!(ext_dec.reported_rx_bps(), Some(1_000_000));
     }
 
     #[test]
