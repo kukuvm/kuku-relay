@@ -1231,9 +1231,9 @@ async fn serve_krp_ws_stream(
                     );
                     let hw_max_h = qos.target_max_height(base_max_h, false, is_wan_or_relay, true);
                     backend.set_h264_bitrate(tid, target_bps);
-                    if eff_hw_fps != last_applied_hw_fps {
-                        last_applied_hw_fps = eff_hw_fps;
-                        backend.set_h264_fps(tid, eff_hw_fps);
+                    if moving_fps != last_applied_hw_fps {
+                        last_applied_hw_fps = moving_fps;
+                        backend.set_h264_fps(tid, moving_fps);
                     }
                     if hw_max_h != last_applied_hw_max_h {
                         last_applied_hw_max_h = hw_max_h;
@@ -2697,7 +2697,9 @@ async fn handle_rpc_text(
                 backend.set_h264_fps(&target_id, eff_fps);
             }
             qos.apply_quality_preset(preset, max_height_px, bitrate_kbps);
-            backend.request_h264_keyframe(&target_id);
+            if qos.has_pending_keyframe_request() {
+                backend.request_h264_keyframe(&target_id);
+            }
             vec![KrpRpcMessage::ActionOk {
                 action: "set_stream_quality".into(),
                 detail: format!("{preset:?}"),
@@ -3361,9 +3363,9 @@ impl VideoQosController {
             ewma_goodput_bps: None,
             consecutive_bad: 0,
             consecutive_good: 0,
-            // Start WAN/Relay conservatively at Tier 3 (540p ~550 Kbps, 25 FPS) so initial IDR frames
-            // cross slow cellular/relay links in <100ms, then ramp smoothly up or down to equilibrium!
-            quality_tier: if is_wan_or_relay { 3 } else { 0 },
+            // Start WAN/Relay at crisp 1080p Tier 1 (~3.2 Mbps) instead of blurry 540p Tier 3,
+            // while BBR standing-queue + socket backpressure step down in <300ms on genuinely slow links!
+            quality_tier: if is_wan_or_relay { 1 } else { 0 },
             ceiling_tier: None,
             downswitch_times: VecDeque::with_capacity(8),
             fec: crate::udp_fast::FecSuppressionController::default(),
@@ -3404,7 +3406,7 @@ impl VideoQosController {
             StreamQualityPreset::UltraLow => 5,
             StreamQualityPreset::Auto => {
                 if is_wan_or_relay {
-                    3
+                    1
                 } else {
                     0
                 }
@@ -3444,7 +3446,7 @@ impl VideoQosController {
         if self.fec.is_active() {
             flags |= QOS_TELEMETRY_FLAG_FEC_ACTIVE;
         }
-        let initial_tier = if self.is_wan_default { 3 } else { 0 };
+        let initial_tier = if self.is_wan_default { 1 } else { 0 };
         if self.preset == StreamQualityPreset::Auto
             && (self.quality_tier > initial_tier || self.ceiling_tier.is_some())
         {
@@ -3517,6 +3519,10 @@ impl VideoQosController {
         max_height_px: Option<u32>,
         bitrate_kbps: Option<u32>,
     ) {
+        let prev_preset = self.preset;
+        let prev_tier = self.quality_tier;
+        let prev_h = self.manual_max_height_px;
+        let prev_bps = self.manual_bitrate_bps;
         self.preset = preset;
         self.manual_max_height_px = max_height_px.filter(|&h| h > 0);
         self.manual_bitrate_bps = bitrate_kbps
@@ -3528,11 +3534,23 @@ impl VideoQosController {
             StreamQualityPreset::Smooth => 2,
             StreamQualityPreset::Low => 4,
             StreamQualityPreset::UltraLow => 5,
-            StreamQualityPreset::Auto => self.quality_tier,
+            StreamQualityPreset::Auto => {
+                if self.manual_max_height_px.is_none() && self.manual_bitrate_bps.is_none() {
+                    if self.is_wan_default { 1 } else { 0 }
+                } else {
+                    self.quality_tier
+                }
+            }
         };
         self.ceiling_tier = None;
         self.downswitch_times.clear();
-        self.force_keyframe = true;
+        if self.preset != prev_preset
+            || self.quality_tier != prev_tier
+            || self.manual_max_height_px != prev_h
+            || self.manual_bitrate_bps != prev_bps
+        {
+            self.force_keyframe = true;
+        }
     }
 
     #[cfg(test)]
@@ -3783,11 +3801,10 @@ impl VideoQosController {
                 }
             } else {
                 match self.quality_tier {
-                    0 => 1080,
-                    1 => 900,
-                    2 => 720,
-                    3 => 540,
-                    4 => 480,
+                    0 | 1 => 1080,
+                    2 => 900,
+                    3 => 720,
+                    4 => 540,
                     _ => 360,
                 }
             }
@@ -3860,39 +3877,33 @@ impl VideoQosController {
             StreamQualityPreset::Auto => {
                 if is_lan && !is_relay {
                     match self.quality_tier {
-                        0 => 10_000_000,
-                        1 => 5_500_000,
-                        2 => 3_000_000,
-                        3 => 1_500_000,
-                        4 => 750_000,
-                        _ => 350_000,
+                        0 => 12_000_000,
+                        1 => 7_000_000,
+                        2 => 4_000_000,
+                        3 => 2_000_000,
+                        4 => 950_000,
+                        _ => 400_000,
                     }
                 } else {
                     match self.quality_tier {
-                        0 => 4_200_000,
-                        1 => 2_200_000,
-                        2 => 1_150_000,
-                        3 => 620_000,
-                        4 => 360_000,
-                        _ => 180_000,
+                        0 => 5_000_000,
+                        1 => 3_200_000,
+                        2 => 1_900_000,
+                        3 => 1_100_000,
+                        4 => 580_000,
+                        _ => 260_000,
                     }
                 }
             }
         };
-        // Clamp against client-measured receive goodput (`0.85 * ewma_goodput`) in Auto mode so we
-        // never pump more bits than the client's real cellular/Wi-Fi downlink is actually draining!
-        let bw_clamped = match (self.preset, self.ewma_goodput_bps) {
-            (StreamQualityPreset::Auto, Some(gp)) if gp > 80_000.0 => {
-                let safe_cap = ((gp * 1.18) as u32).clamp(150_000, 16_000_000);
-                raw_bps.min(safe_cap)
-            }
-            _ => raw_bps,
-        };
-        // HEVC (H.265) delivers equivalent visual quality at ~68% of H.264's bitrate!
+        // Never clamp encoder bitrate against application-limited `ewma_goodput_bps`: when the screen
+        // is static or only cursor hover changes occur, `rx_bps` drops near 0 KB/s because 99% of
+        // macroblocks are P_SKIP — clamping against `rx_bps` starves the encoder the instant motion starts!
+        // Real bottleneck congestion is driven exclusively by BBR queue delay + socket backpressure + loss.
         if is_hevc {
-            ((u64::from(bw_clamped) * 68) / 100).clamp(120_000, 30_000_000) as u32
+            ((u64::from(raw_bps) * 78) / 100).clamp(130_000, 32_000_000) as u32
         } else {
-            bw_clamped.clamp(140_000, 35_000_000)
+            raw_bps.clamp(150_000, 35_000_000)
         }
     }
 }
@@ -4066,7 +4077,7 @@ mod tests {
         }
         assert!(qos.quality_tier() >= 1);
         assert!(qos.take_force_keyframe());
-        assert!(qos.target_h264_bitrate_bps(true, false, false) <= 2_200_000);
+        assert!(qos.target_h264_bitrate_bps(true, false, false) <= 3_200_000);
 
         // Steady 4G cellular RTT (~220ms baseline, <30ms jitter) recovers tier cleanly after ceiling TTL
         let mut recovery_qos = VideoQosController::new();
@@ -4124,8 +4135,8 @@ mod tests {
         qos.apply_quality_preset(StreamQualityPreset::UltraLow, None, None);
         assert_eq!(qos.target_max_height(0, false, true, true), 360);
         assert_eq!(qos.target_h264_bitrate_bps(true, false, false), 200_000);
-        // HEVC uses ~32% fewer bits than H.264 for the same quality preset
-        assert!(qos.target_h264_bitrate_bps(true, false, true) < 150_000);
+        // HEVC uses ~22% fewer bits than H.264 for the same quality preset
+        assert!(qos.target_h264_bitrate_bps(true, false, true) < 170_000);
     }
 
     #[tokio::test]
@@ -4433,7 +4444,7 @@ mod tests {
         assert!(!qos.take_force_keyframe(), "PLI within 600ms cooldown must be throttled");
 
         // Charge an oversized IDR burst into RtxBudgetLedger so debt exceeds burst limit
-        qos.record_sent_with_backpressure(2, 220 * 1024, Duration::ZERO, t0 + Duration::from_millis(320));
+        qos.record_sent_with_backpressure(2, 950 * 1024, Duration::ZERO, t0 + Duration::from_millis(320));
         assert!(qos.snapshot_telemetry(false).rtx_debt_kb >= 100);
 
         // Even after 600ms, while RTX debt exceeds burst cap, another PLI is deferred until debt drains
@@ -4529,6 +4540,39 @@ mod tests {
                 width: 13, // 5..=17
                 height: 7, // 3..=9
             }
+        );
+    }
+
+    #[test]
+    fn idle_low_rx_goodput_never_starves_motion_bitrate_or_drops_1080p_resolution() {
+        let mut qos = VideoQosController::new_for_link(true);
+        let t0 = Instant::now();
+        assert_eq!(qos.quality_tier(), 1);
+        assert_eq!(qos.target_max_height(0, false, true, true), 1080);
+        assert_eq!(qos.target_h264_bitrate_bps(true, false, false), 3_200_000);
+
+        // Simulate static screen / tiny hover P-frames where client receives only ~120 Kbps (`rx_kbps_div8 = 15`)
+        for seq in 1..=8u32 {
+            let sent = t0 + Duration::from_millis(u64::from(seq) * 250);
+            qos.record_sent(seq, sent);
+            qos.on_ack(
+                VideoFrameAck {
+                    acked_seq: seq,
+                    flags: 0,
+                    render_delay_ms: 8,
+                    rx_kbps_div8: 15, // 120 Kbps application-limited idle rate
+                    jitter_ms: 6,
+                },
+                sent + Duration::from_millis(45),
+            );
+        }
+
+        // Moving the mouse immediately afterward MUST retain full 3.2 Mbps / 5.0 Mbps @ 1080p clarity!
+        assert!(qos.quality_tier() <= 1);
+        assert_eq!(qos.target_max_height(0, false, true, true), 1080);
+        assert!(
+            qos.target_h264_bitrate_bps(true, false, false) >= 3_200_000,
+            "idle rx_bps must never starve encoder bitrate below 3.2 Mbps on mouse movement"
         );
     }
 }

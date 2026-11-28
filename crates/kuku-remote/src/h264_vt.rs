@@ -772,9 +772,9 @@ mod macos_vt {
         }
 
         unsafe fn set_data_rate_limits(&self, bitrate_bps: u32) {
-            // Tight ~1.36x 1-second burst cap (`17 / 100` bytes/sec, floor 18 KB/s = 144 Kbps)
-            // so ultra-low 180-400 Kbps modes truly stay small without spiking TCP/UDP buffers!
-            let bytes_per_sec = ((u64::from(bitrate_bps) * 17) / 100).max(18 * 1024) as i32;
+            // 2.56x 1-second peak burst allowance (`32 / 100` bytes/sec, floor 64 KB/s) so IDR keyframes
+            // and UI motion never starve trailing P-frames into high-QP macroblock blur.
+            let bytes_per_sec = ((u64::from(bitrate_bps) * 32) / 100).max(64 * 1024) as i32;
             let period_secs: f64 = 1.0;
             let n_bytes = unsafe {
                 CFNumberCreate(

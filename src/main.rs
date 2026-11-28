@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::net::SocketAddr;
 
-use kuku_proto::OfficialRelayNodeCert;
+use axum::serve::ListenerExt;
 use kuku_relay::{
-    RelayRuntimeOptions, RelayServerConfig, RelayState, generate_ed25519_keypair,
-    load_persisted_runtime_state, now_epoch_ms, run_dynamic_relay_server,
+    PROTOCOL_VERSION, SelfHostedConfig, SelfHostedRelayState, bind_random_high_port_sync,
+    bind_tuned_addr_str_sync, bind_tuned_udp_socket, build_router, detect_primary_local_ip,
+    generate_access_key, generate_ed25519_keypair, spawn_self_hosted_udp_relay,
+    tune_accepted_tcp_stream, validate_access_key,
 };
 
 fn cli_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -16,7 +16,7 @@ fn cli_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         .map(|w| w[1].as_str())
 }
 
-async fn shutdown_signal(state: Arc<RelayState>) {
+async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -37,28 +37,51 @@ async fn shutdown_signal(state: Arc<RelayState>) {
         _ = ctrl_c => {}
         _ = terminate => {}
     }
-    state.draining.store(true, Ordering::Relaxed);
-    eprintln!("kuku-relay draining and shutting down gracefully...");
+    eprintln!("kuku-self-hosted-relay shutting down gracefully...");
 }
 
-fn split_bind_host_port(bind: &str, default_host: &str, default_port: u16) -> (String, u16) {
-    if let Ok(sock) = bind.parse::<std::net::SocketAddr>() {
-        return (sock.ip().to_string(), sock.port());
+fn print_startup_banner(
+    bind_addr: SocketAddr,
+    public_host: &str,
+    public_port_override: Option<u16>,
+    access_key: &str,
+    pubkey_hex: Option<&str>,
+) {
+    let listen_port = bind_addr.port();
+    let external_port = public_port_override.filter(|&p| p > 0).unwrap_or(listen_port);
+    let display_ip = match public_host.trim() {
+        "" | "0.0.0.0" | "::" => detect_primary_local_ip(),
+        other => other.to_owned(),
+    };
+    let endpoint = format!("ws://{display_ip}:{external_port}");
+
+    println!();
+    println!("========================================================================");
+    println!("  KuKu Self-Hosted Relay - Ready");
+    println!("========================================================================");
+    println!();
+    println!("  Status          : Running (Zero-Copy / Mandatory Key / Zero Telemetry)");
+    println!("  Protocol        : v{PROTOCOL_VERSION} (E2EE X25519 + ChaCha20-Poly1305)");
+    println!("  Listen Address  : {bind_addr}");
+    if external_port != listen_port {
+        println!("  NAT Port Map    : {display_ip}:{external_port} -> 0.0.0.0:{listen_port}");
     }
-    if let Some((h, p)) = bind.rsplit_once(':') {
-        if let Ok(port) = p.trim().parse::<u16>() {
-            let clean_h = h.trim();
-            return (
-                if clean_h.is_empty() {
-                    default_host.to_owned()
-                } else {
-                    clean_h.to_owned()
-                },
-                port,
-            );
-        }
+    println!();
+    println!("------------------------------------------------------------------------");
+    println!("  Client Configuration (Copy & Save)");
+    println!("------------------------------------------------------------------------");
+    println!();
+    println!("  Server URL      : {endpoint}");
+    println!("  Host:Port       : {display_ip}:{external_port}");
+    println!("  Access Key      : {access_key}");
+    if let Some(pk) = pubkey_hex {
+        println!("  Public Key      : {pk}");
     }
-    (default_host.to_owned(), default_port)
+    println!();
+    println!("  Health Check    : http://{display_ip}:{external_port}/healthz");
+    println!();
+    println!("========================================================================");
+    println!();
 }
 
 #[tokio::main]
@@ -66,22 +89,18 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Usage: kuku-relay [--bind 0.0.0.0:17690] [--port 17690] [--keygen] [--version]\n\n\
-             Official KuKu Cloud zero-copy high-concurrency managed edge relay. Environment:\n  \
-             OFFICIAL_AUTHORITY_PUBKEY_HEX\n  \
-             OFFICIAL_NODE_SECRET\n  \
-             OFFICIAL_NODE_CERT_JSON\n  \
-             CLOUD_HEARTBEAT_URL (optional, e.g. https://api.kukuvm.com/v1/relay/heartbeat)\n  \
-             CLOUD_HEARTBEAT_TOKEN (optional, Bearer token from /v1/relay/enroll)\n  \
-             RELAY_STATE_FILE (optional, default: /var/lib/kuku-relay/runtime-state.json if writable)\n  \
-             RELAY_AUTO_UPDATE (default: true, verifies Ed25519 SignedRelayUpdateManifest)\n  \
-             RELAY_MAX_SESSIONS (default: 2000)\n  \
-             RELAY_MAX_BANDWIDTH_MBPS (default: 1000)"
+            "Usage: kuku-self-hosted-relay [OPTIONS]\n\n\
+             Options:\n  \
+               --port, -p <PORT>        Internal TCP listen port (or RELAY_PORT; default: random 10000-50000)\n  \
+               --public-port <PORT>     External NAT mapped port shown in Server URL (or RELAY_PUBLIC_PORT)\n  \
+               --bind <HOST:PORT>       Explicit bind address (overrides --port)\n  \
+               --access-key, -k <KEY>   Mandatory shared key >= 8 chars (default: auto-generated)\n  \
+               --public-ip <HOST>       Public IP or domain displayed in connection config\n  \
+               --pubkey <HEX>           Optional Ed25519 public key fingerprint\n  \
+               --max-sessions <N>       Concurrent active relay sessions cap (default: 4096)\n  \
+               --keygen                 Generate an Ed25519 keypair JSON and exit\n  \
+               --help, -h               Show this help message"
         );
-        return;
-    }
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("kuku-relay {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     if args.iter().any(|a| a == "--keygen") {
@@ -92,127 +111,107 @@ async fn main() {
         );
         return;
     }
+    if args.iter().any(|a| a == "--no-auth") {
+        eprintln!(
+            "FATAL: --no-auth has been removed for security. Self-hosted relay nodes MUST require an Access Key (>= 8 chars)."
+        );
+        std::process::exit(1);
+    }
 
-    let env_host = std::env::var("RELAY_HOST").unwrap_or_else(|_| "0.0.0.0".to_owned());
-    let env_port = cli_flag(&args, "--port")
+    let host = std::env::var("RELAY_HOST").unwrap_or_else(|_| "0.0.0.0".to_owned());
+    let explicit_port = cli_flag(&args, "--port")
         .or_else(|| cli_flag(&args, "-p"))
         .map(str::to_owned)
         .or_else(|| std::env::var("RELAY_PORT").ok())
+        .or_else(|| std::env::var("PORT").ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let public_port_override = cli_flag(&args, "--public-port")
+        .map(str::to_owned)
+        .or_else(|| std::env::var("RELAY_PUBLIC_PORT").ok())
         .and_then(|s| s.trim().parse::<u16>().ok())
-        .unwrap_or(17690);
+        .filter(|&p| p > 0);
 
-    let (bind_host, mut initial_port) = match cli_flag(&args, "--bind") {
-        Some(b) => split_bind_host_port(b, &env_host, env_port),
-        None => (env_host, env_port),
+    let std_listener = if let Some(bind_arg) = cli_flag(&args, "--bind") {
+        bind_tuned_addr_str_sync(bind_arg).expect("failed to bind --bind address")
+    } else if let Some(port_str) = explicit_port {
+        let bind_addr = format!("{host}:{port_str}");
+        bind_tuned_addr_str_sync(&bind_addr).expect("failed to bind RELAY_HOST:RELAY_PORT")
+    } else {
+        bind_random_high_port_sync(&host).expect("failed to bind random high port 10000-50000")
     };
+    let local_addr = std_listener
+        .local_addr()
+        .expect("failed to query bound address");
 
-    let state_file: Option<PathBuf> = std::env::var("RELAY_STATE_FILE")
-        .ok()
+    let raw_key = cli_flag(&args, "--access-key")
+        .or_else(|| cli_flag(&args, "--key"))
+        .or_else(|| cli_flag(&args, "-k"))
+        .map(str::to_owned)
+        .or_else(|| std::env::var("SELF_HOSTED_ACCESS_KEY").ok())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            let default_dir = PathBuf::from("/var/lib/kuku-relay");
-            default_dir.is_dir().then(|| default_dir.join("runtime-state.json"))
-        });
+        .unwrap_or_else(generate_access_key);
 
-    let persisted = state_file
-        .as_deref()
-        .and_then(load_persisted_runtime_state);
-    if cli_flag(&args, "--bind").is_none() && cli_flag(&args, "--port").is_none() {
-        if let Some(ref p) = persisted {
-            if p.listen_port > 0 {
-                initial_port = p.listen_port;
-            }
-        }
-    }
-
-    let official_authority_pubkey_hex = std::env::var("OFFICIAL_AUTHORITY_PUBKEY_HEX")
-        .unwrap_or_else(|_| {
-            eprintln!("FATAL: OFFICIAL_AUTHORITY_PUBKEY_HEX is required for official relay nodes");
-            std::process::exit(1);
-        });
-    let official_node_secret = std::env::var("OFFICIAL_NODE_SECRET").unwrap_or_else(|_| {
-        eprintln!("FATAL: OFFICIAL_NODE_SECRET is required for official relay nodes");
+    let access_key = validate_access_key(Some(&raw_key)).unwrap_or_else(|e| {
+        eprintln!("FATAL: {e}");
         std::process::exit(1);
     });
-    let official_cert_raw = std::env::var("OFFICIAL_NODE_CERT_JSON").unwrap_or_else(|_| {
-        eprintln!("FATAL: OFFICIAL_NODE_CERT_JSON is required for official relay nodes");
-        std::process::exit(1);
-    });
-    let mut official_node_cert =
-        serde_json::from_str::<OfficialRelayNodeCert>(official_cert_raw.trim()).unwrap_or_else(
-            |e| {
-                eprintln!("FATAL: invalid OFFICIAL_NODE_CERT_JSON: {e}");
-                std::process::exit(1);
-            },
-        );
-    if let Some(saved_cert) = persisted.as_ref().and_then(|p| p.cert.clone()) {
-        if saved_cert.issued_at_ms >= official_node_cert.issued_at_ms
-            && saved_cert
-                .verify_with_authority_pubkey(&official_authority_pubkey_hex, now_epoch_ms())
-                .is_ok()
-        {
-            official_node_cert = saved_cert;
-        }
-    }
 
-    let max_sessions = std::env::var("RELAY_MAX_SESSIONS")
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(2000);
-    let max_bandwidth_mbps = std::env::var("RELAY_MAX_BANDWIDTH_MBPS")
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(1000);
-    let auto_update_enabled = std::env::var("RELAY_AUTO_UPDATE")
-        .ok()
-        .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
-        .or_else(|| persisted.as_ref().and_then(|p| p.auto_update_enabled))
-        .unwrap_or(true);
-    let cloud_heartbeat_url = std::env::var("CLOUD_HEARTBEAT_URL")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let cloud_heartbeat_token = std::env::var("CLOUD_HEARTBEAT_TOKEN")
-        .ok()
+    let server_pubkey_hex = cli_flag(&args, "--pubkey")
+        .map(str::to_owned)
+        .or_else(|| std::env::var("SELF_HOSTED_PUBKEY_HEX").ok())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
-    let cfg = RelayServerConfig {
-        official_authority_pubkey_hex,
-        official_node_secret,
-        official_node_cert,
-    };
-    let opts = RelayRuntimeOptions {
+    let max_sessions = cli_flag(&args, "--max-sessions")
+        .map(str::to_owned)
+        .or_else(|| std::env::var("RELAY_MAX_SESSIONS").ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(4096);
+
+    let public_ip = cli_flag(&args, "--public-ip")
+        .map(str::to_owned)
+        .or_else(|| std::env::var("RELAY_PUBLIC_IP").ok())
+        .unwrap_or_default();
+
+    let state = SelfHostedRelayState::try_new(SelfHostedConfig {
+        access_key: Some(access_key.clone()),
+        server_pubkey_hex: server_pubkey_hex.clone(),
         max_sessions,
-        max_bandwidth_mbps,
-        cloud_heartbeat_url: cloud_heartbeat_url.clone(),
-        cloud_heartbeat_token,
-        binary_version: env!("CARGO_PKG_VERSION").to_owned(),
-        initial_listen_port: initial_port,
-        state_file,
-        auto_update_enabled,
-        test_update_target_exe: None,
-    };
-
-    let state = RelayState::try_new_with_options(cfg, opts).unwrap_or_else(|e| {
-        eprintln!("FATAL official relay configuration: {e}");
+    })
+    .unwrap_or_else(|e| {
+        eprintln!("FATAL: {e}");
         std::process::exit(1);
     });
-    let node_id = state.current_cert().node_id;
-    println!(
-        "kuku-relay v{} (official_managed, node_id={node_id}, max_sessions={max_sessions}, max_bw={max_bandwidth_mbps}Mbps, auto_update={auto_update_enabled}, heartbeat={}) listening on {bind_host}:{initial_port}",
-        env!("CARGO_PKG_VERSION"),
-        cloud_heartbeat_url.as_deref().unwrap_or("disabled")
+    let (udp_stop_tx, udp_stop_rx) = tokio::sync::watch::channel(false);
+    let udp_handle = bind_tuned_udp_socket(local_addr)
+        .ok()
+        .map(|udp| spawn_self_hosted_udp_relay(udp, std::sync::Arc::clone(&state), udp_stop_rx));
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::from_std(std_listener)
+        .expect("failed to convert std listener to tokio listener");
+
+    print_startup_banner(
+        local_addr,
+        &public_ip,
+        public_port_override,
+        &access_key,
+        server_pubkey_hex.as_deref(),
     );
-    let shutdown_state = Arc::clone(&state);
-    run_dynamic_relay_server(
-        &bind_host,
-        initial_port,
-        state,
-        shutdown_signal(shutdown_state),
+
+    axum::serve(
+        listener.tap_io(tune_accepted_tcp_stream),
+        app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = udp_stop_tx.send(true);
+    })
     .await
-    .expect("kuku-relay server error");
+    .expect("kuku-self-hosted-relay server error");
+    if let Some(uh) = udp_handle {
+        uh.abort();
+    }
 }
