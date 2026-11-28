@@ -47,7 +47,8 @@ pub use preflight::{
 };
 pub use server::{
     RemoteHostBackend, compress_rgba_fast, connect_host_to_relay_ws,
-    connect_host_to_relay_ws_with_paired_notify, spawn_krp_host_server,
+    connect_host_to_relay_ws_with_paired_notify, rotate_host_reconnect_secret_epoch,
+    spawn_krp_host_server,
 };
 pub use shortcut::{
     CreatedShortcutArtifact, RemoteShortcutRequest, build_ios_webclip_html,

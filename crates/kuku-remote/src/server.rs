@@ -52,10 +52,19 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+static HOST_RECONNECT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Invalidates all previously minted 15-minute `reconnect_ticket`s on this host (used when the
+/// local host user explicitly clicks Disconnect / Panic Stop to evict an active controller).
+pub fn rotate_host_reconnect_secret_epoch() {
+    HOST_RECONNECT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 fn mint_host_reconnect_ticket(host_id: &str, account_uid: Option<&str>) -> String {
     let exp = now_unix_secs().saturating_add(HOST_RECONNECT_TICKET_TTL_SECS);
+    let epoch = HOST_RECONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
     let uid = account_uid.unwrap_or("-");
-    let payload = format!("krp-reconn-v1:{host_id}:{uid}:{exp}");
+    let payload = format!("krp-reconn-v1:{epoch}:{host_id}:{uid}:{exp}");
     let sig = kuku_proto::hmac_sha256_hex(host_reconnect_secret(), payload.as_bytes());
     format!("{exp}.{sig}")
 }
@@ -85,8 +94,9 @@ fn verify_host_reconnect_ticket(
     if now_unix_secs() > exp {
         return false;
     }
+    let epoch = HOST_RECONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
     let uid = account_uid.unwrap_or("-");
-    let payload = format!("krp-reconn-v1:{host_id}:{uid}:{exp}");
+    let payload = format!("krp-reconn-v1:{epoch}:{host_id}:{uid}:{exp}");
     let expected_sig = kuku_proto::hmac_sha256_hex(host_reconnect_secret(), payload.as_bytes());
     if !crate::e2ee::verify_exact_pin_channel_binding(
         &[0x4Bu8; 32],
@@ -369,9 +379,64 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn sign_out_host_account(&self, _caller_platform: &str) -> Result<(), String> {
         Err("remote_signout_unsupported".into())
     }
+    /// Optional pre-connection gate (e.g. post-kick cooldown so an evicted controller cannot auto-reconnect immediately).
+    fn check_connection_allowed(&self) -> Result<(), (String, String)> {
+        Ok(())
+    }
+    /// Lifecycle hook fired as soon as a remote controller authenticates via `Hello`.
+    fn on_controller_connected(
+        &self,
+        _session_id: &str,
+        _client_name: &str,
+        _client_platform: &str,
+        _peer_desc: &str,
+        _is_relay: bool,
+    ) {
+    }
+    /// Lifecycle hook fired when an authenticated controller views the screen, injects input, syncs clipboard, or transfers files.
+    fn on_controller_activity(
+        &self,
+        _session_id: &str,
+        _activity_kind: &str,
+        _detail: Option<&str>,
+    ) {
+    }
+    /// Lifecycle hook fired unconditionally when the controller's KRP session disconnects.
+    fn on_controller_disconnected(&self, _session_id: &str) {}
     /// Wakes an idle (`still_fps`) capture/encoder pipeline immediately (`0ms`) when user input arrives.
     fn wake_capture(&self, _target_id: &str, _moving_fps: u32) {}
     fn dispatch_input(&self, target_id: &str, packet: KrpInputPacket) -> Result<(), String>;
+}
+
+struct ActiveControllerDisconnectGuard {
+    backend: Arc<dyn RemoteHostBackend>,
+    session_id: String,
+    active: bool,
+}
+
+impl Drop for ActiveControllerDisconnectGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.backend.on_controller_disconnected(&self.session_id);
+        }
+    }
+}
+
+fn classify_krp_input_activity(pkt: &KrpInputPacket) -> (&'static str, bool) {
+    match pkt {
+        KrpInputPacket::PointerMouse { buttons, .. } => {
+            if *buttons != 0 {
+                ("mouse_click", true)
+            } else {
+                ("mouse_move", false)
+            }
+        }
+        KrpInputPacket::WheelScroll { .. } => ("mouse_scroll", false),
+        KrpInputPacket::HidKey { .. } | KrpInputPacket::TextCommit(_) => ("keyboard_input", true),
+        KrpInputPacket::Multitouch { .. } => ("touch_control", false),
+        KrpInputPacket::NavAction(_) => ("system_nav", true),
+        KrpInputPacket::Gamepad { .. } => ("gamepad_input", false),
+    }
 }
 
 fn sanitize_agent_file_name(original_name: &str) -> String {
@@ -687,12 +752,25 @@ async fn serve_krp_ws_stream(
     let mut chunk = [0u8; 32 * 1024];
     let mut rx_frag: Option<(u8, Vec<u8>)> = None;
 
+    static NEXT_KRP_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let session_id = format!(
+        "krps_{}",
+        NEXT_KRP_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let mut session_disconnect_guard = ActiveControllerDisconnectGuard {
+        backend: Arc::clone(&backend),
+        session_id: session_id.clone(),
+        active: false,
+    };
+    let mut last_input_activity_report: (Instant, &'static str) = (Instant::now(), "");
+
     let is_loopback = peer_ip.is_some_and(|ip| ip.is_loopback());
     let is_self_hosted_relay = mask_outbound && policy_override.is_none();
     let require_e2ee = mask_outbound;
     let mut rx_cipher: Option<crate::e2ee::KrpE2eeHalfCipher> = None;
     let mut e2ee_transcript_id: Option<[u8; 32]> = None;
     let mut authenticated = false;
+    let mut authenticated_client_name = String::new();
     let mut authenticated_client_platform = String::new();
     let mut failed_auth_attempts: u8 = 0;
     let mut subscribed_target: Option<String> = None;
@@ -920,7 +998,16 @@ async fn serve_krp_ws_stream(
                         }
                     } else if let Some(ref tid) = subscribed_target {
                         if let Ok(pkt) = KrpInputPacket::decode(&bin) {
-                            cadence.on_input(Instant::now());
+                            let now_in = Instant::now();
+                            let (act_kind, discrete) = classify_krp_input_activity(&pkt);
+                            if (discrete && last_input_activity_report.1 != act_kind)
+                                || now_in.saturating_duration_since(last_input_activity_report.0)
+                                    >= Duration::from_millis(350)
+                            {
+                                last_input_activity_report = (now_in, act_kind);
+                                backend.on_controller_activity(&session_id, act_kind, None);
+                            }
+                            cadence.on_input(now_in);
                             next_frame_at = tokio::time::Instant::now();
                             let wake_fps =
                                 qos.effective_stream_fps(target_stream_fps, mask_outbound || !is_lan);
@@ -1024,7 +1111,16 @@ async fn serve_krp_ws_stream(
                             }
                         } else if let Some(ref tid) = subscribed_target {
                             if let Ok(pkt) = KrpInputPacket::decode(&bin) {
-                                cadence.on_input(Instant::now());
+                                let now_in = Instant::now();
+                                let (act_kind, discrete) = classify_krp_input_activity(&pkt);
+                                if (discrete && last_input_activity_report.1 != act_kind)
+                                    || now_in.saturating_duration_since(last_input_activity_report.0)
+                                        >= Duration::from_millis(350)
+                                {
+                                    last_input_activity_report = (now_in, act_kind);
+                                    backend.on_controller_activity(&session_id, act_kind, None);
+                                }
+                                cadence.on_input(now_in);
                                 next_frame_at = tokio::time::Instant::now();
                                 let wake_fps = qos
                                     .effective_stream_fps(target_stream_fps, mask_outbound || !is_lan);
@@ -1045,6 +1141,7 @@ async fn serve_krp_ws_stream(
                     let (mut resp_list, fatal_auth) = handle_rpc_text(
                         &txt,
                         req_id,
+                        &session_id,
                         &backend,
                         is_lan,
                         is_self_hosted_relay,
@@ -1053,6 +1150,7 @@ async fn serve_krp_ws_stream(
                         &auth_failures,
                         policy_override.as_ref(),
                         &mut authenticated,
+                        &mut authenticated_client_name,
                         &mut authenticated_client_platform,
                         &mut failed_auth_attempts,
                         &mut subscribed_target,
@@ -1070,6 +1168,21 @@ async fn serve_krp_ws_stream(
                     )
                     .await;
                     if !was_auth && authenticated {
+                        session_disconnect_guard.active = true;
+                        let peer_desc = peer_ip.map(|ip| ip.to_string()).unwrap_or_else(|| {
+                            if is_self_hosted_relay {
+                                "self-hosted-relay".into()
+                            } else {
+                                "cloud-relay".into()
+                            }
+                        });
+                        backend.on_controller_connected(
+                            &session_id,
+                            &authenticated_client_name,
+                            &authenticated_client_platform,
+                            &peer_desc,
+                            mask_outbound,
+                        );
                         if let Some(ref mux) = udp_mux {
                             let (ukey, _sid, ukey_hex, advertised_port) = match mux.relay_info.as_ref() {
                                 Some((rsid, rport)) => {
@@ -1405,7 +1518,6 @@ async fn serve_krp_ws_stream(
                                         is_wan_or_relay,
                                         false,
                                     );
-                                    let cur_tier = qos.current_tier();
                                     let prev_opt = if force_kf { None } else { prev_rgb565.take() };
                                     encode_task = Some(tokio::task::spawn_blocking(move || {
                                         let t_cap = Instant::now();
@@ -1420,7 +1532,7 @@ async fn serve_krp_ws_stream(
                                         let t_enc = Instant::now();
                                         let (encoded, next_prev, unchanged) =
                                             encode_wan_rgb565_packet_quantized(
-                                                &rgba, w, h, s, rot, max_h, cur_tier, prev_opt,
+                                                &rgba, w, h, s, rot, max_h, 0, prev_opt,
                                             );
                                         let encode_tenths_ms = duration_to_tenths_ms(t_enc.elapsed());
                                         EncodeJobResult::WanRgb565 {
@@ -1500,7 +1612,16 @@ async fn serve_krp_ws_stream(
                             }
                         } else if let Some(ref tid) = subscribed_target {
                             if let Ok(pkt) = KrpInputPacket::decode(&bin) {
-                                cadence.on_input(Instant::now());
+                                let now_in = Instant::now();
+                                let (act_kind, discrete) = classify_krp_input_activity(&pkt);
+                                if (discrete && last_input_activity_report.1 != act_kind)
+                                    || now_in.saturating_duration_since(last_input_activity_report.0)
+                                        >= Duration::from_millis(350)
+                                {
+                                    last_input_activity_report = (now_in, act_kind);
+                                    backend.on_controller_activity(&session_id, act_kind, None);
+                                }
+                                cadence.on_input(now_in);
                                 next_frame_at = tokio::time::Instant::now();
                                 let wake_fps = qos
                                     .effective_stream_fps(target_stream_fps, mask_outbound || !is_lan);
@@ -1710,6 +1831,7 @@ fn is_safe_upload_id(id: &str) -> bool {
 async fn handle_rpc_text(
     txt: &str,
     req_id: Option<u64>,
+    session_id: &str,
     backend: &Arc<dyn RemoteHostBackend>,
     is_lan: bool,
     is_self_hosted_relay: bool,
@@ -1718,6 +1840,7 @@ async fn handle_rpc_text(
     auth_failures: &PeerAuthFailureMap,
     policy_override: Option<&EntitlementPolicy>,
     authenticated: &mut bool,
+    authenticated_client_name: &mut String,
     authenticated_client_platform: &mut String,
     failed_auth_attempts: &mut u8,
     subscribed_target: &mut Option<String>,
@@ -1760,6 +1883,15 @@ async fn handle_rpc_text(
         ..
     } = &req
     {
+        if let Err((err_code, err_msg)) = backend.check_connection_allowed() {
+            return (
+                vec![KrpRpcMessage::Error {
+                    code: err_code,
+                    message: err_msg,
+                }],
+                true,
+            );
+        }
         if is_peer_rate_limited(auth_failures, peer_ip) {
             return (
                 vec![KrpRpcMessage::Error {
@@ -1923,6 +2055,12 @@ async fn handle_rpc_text(
             }
         }
         *authenticated = true;
+        let trimmed_name = client_name.trim();
+        *authenticated_client_name = if trimmed_name.is_empty() {
+            "KuKu Controller".to_owned()
+        } else {
+            trimmed_name.chars().take(64).collect()
+        };
         *authenticated_client_platform = client_platform.trim().to_ascii_lowercase();
         *failed_auth_attempts = 0;
         clear_peer_auth_failures(auth_failures, peer_ip);
@@ -2024,6 +2162,7 @@ async fn handle_rpc_text(
                 || *client_accepts_hevc;
             *last_sent_seq = 0;
             backend.set_h264_fps(&target_id, *target_stream_fps);
+            backend.on_controller_activity(session_id, "stream_view", Some(&target_id));
             vec![KrpRpcMessage::ActionOk {
                 action: "subscribe_stream".into(),
                 detail: format!("streaming {target_id} at up to {eff_fps} fps"),
@@ -2031,6 +2170,7 @@ async fn handle_rpc_text(
         }
         KrpRpcRequest::UnsubscribeStream => {
             *subscribed_target = None;
+            backend.on_controller_activity(session_id, "idle_connected", None);
             vec![KrpRpcMessage::ActionOk {
                 action: "unsubscribe_stream".into(),
                 detail: "stopped".into(),
@@ -2057,6 +2197,7 @@ async fn handle_rpc_text(
             auto_start,
             orientation,
         } => {
+            backend.on_controller_activity(session_id, "launch_app", Some(&package_name));
             let b = Arc::clone(backend);
             let tid = target_id.clone();
             let pkg = package_name.clone();
@@ -2170,6 +2311,11 @@ async fn handle_rpc_text(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("package")
                 .to_ascii_lowercase();
+            backend.on_controller_activity(
+                session_id,
+                if kind == "file" { "file_upload" } else { "apk_install" },
+                Some(&file_name),
+            );
             let ext: String = if kind == "file" {
                 Path::new(&file_name)
                     .extension()
@@ -2406,6 +2552,9 @@ async fn handle_rpc_text(
             Vec::new()
         }
         KrpRpcRequest::SetBlackoutKeepAwake { target_id, enabled } => {
+            if enabled {
+                backend.on_controller_activity(session_id, "privacy_blackout", None);
+            }
             match backend.set_blackout_keepawake(&target_id, enabled) {
                 Ok(()) => vec![KrpRpcMessage::ActionOk {
                     action: "set_blackout_keepawake".into(),
@@ -2417,14 +2566,18 @@ async fn handle_rpc_text(
                 }],
             }
         }
-        KrpRpcRequest::GetClipboard { target_id } => match backend.get_clipboard(&target_id) {
-            Ok(text) => vec![KrpRpcMessage::ClipboardData { target_id, text }],
-            Err(e) => vec![KrpRpcMessage::Error {
-                code: "clipboard_get_failed".into(),
-                message: e,
-            }],
-        },
+        KrpRpcRequest::GetClipboard { target_id } => {
+            backend.on_controller_activity(session_id, "clipboard_sync", None);
+            match backend.get_clipboard(&target_id) {
+                Ok(text) => vec![KrpRpcMessage::ClipboardData { target_id, text }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "clipboard_get_failed".into(),
+                    message: e,
+                }],
+            }
+        }
         KrpRpcRequest::SetClipboard { target_id, text } => {
+            backend.on_controller_activity(session_id, "clipboard_sync", None);
             if let Ok(mut g) = last_pushed_clipboard.lock() {
                 *g = text.clone();
             }
@@ -2542,6 +2695,7 @@ async fn handle_rpc_text(
             target_id,
             remote_path,
         } => {
+            backend.on_controller_activity(session_id, "file_download", Some(&remote_path));
             if !is_safe_upload_id(&transfer_id) {
                 return (
                     vec![KrpRpcMessage::Error {
@@ -2706,6 +2860,7 @@ async fn handle_rpc_text(
             }]
         }
         KrpRpcRequest::SendKeyCombo { target_id, combo } => {
+            backend.on_controller_activity(session_id, "shortcut_combo", Some(&combo));
             let b = Arc::clone(backend);
             let tid = target_id.clone();
             let c = combo.clone();
@@ -3322,7 +3477,7 @@ pub(crate) struct VideoQosController {
     ewma_goodput_bps: Option<f64>,
     consecutive_bad: u8,
     consecutive_good: u8,
-    quality_tier: u8, // 0 = 1080p+, 1 = 900p, 2 = 720p, 3 = 540p, 4 = 480p (Low), 5 = 360p (UltraLow)
+    quality_tier: u8, // Always-Crisp FPS & pacing tier (0 = 60fps, 1 = 45fps, 2 = 30fps, 3 = 20fps, 4 = 12fps, 5 = 8fps; spatial resolution stays 1080p+ crisp!)
     ceiling_tier: Option<(u8, Instant)>,
     downswitch_times: VecDeque<Instant>,
     fec: crate::udp_fast::FecSuppressionController,
@@ -3340,8 +3495,8 @@ pub(crate) struct VideoQosController {
 
 impl VideoQosController {
     const MAX_TIER: u8 = 5;
-    const IN_FLIGHT_SAFETY_TIMEOUT: Duration = Duration::from_millis(550);
-    const CEILING_MEMORY_TTL: Duration = Duration::from_secs(14);
+    const IN_FLIGHT_SAFETY_TIMEOUT: Duration = Duration::from_millis(2200);
+    const CEILING_MEMORY_TTL: Duration = Duration::from_secs(3);
     const MIN_KEYFRAME_INTERVAL: Duration = Duration::from_millis(600);
     const DOWNSWITCH_WINDOW: Duration = Duration::from_secs(60);
     const MAX_DOWNSWITCHES_PER_MIN: usize = 4;
@@ -3428,6 +3583,7 @@ impl VideoQosController {
         self.h264_active = active;
     }
 
+    #[allow(dead_code)]
     pub fn current_tier(&self) -> u8 {
         self.quality_tier
     }
@@ -3490,9 +3646,14 @@ impl VideoQosController {
 
     fn max_in_flight_wan(&self) -> usize {
         if self.h264_active {
-            // Never choke zero-B-frame H.264/HEVC on high-RTT relay/VPN links (e.g. 500–700ms base RTT)
-            // with a tiny frame-count window; byte BDP + 2-slot socket backpressure pace congestion!
-            48
+            // Always-Crisp pacing: healthy links pipeline 24 frames across high-RTT relays, while
+            // congested links narrow in-flight frames to 3 so the host holds transmission cleanly
+            // (preserving the last sharp frame on screen) until in-flight bytes finish delivering!
+            match self.quality_tier {
+                0 | 1 => 24,
+                2 | 3 => 10,
+                _ => 3,
+            }
         } else {
             match self.quality_tier {
                 0 | 1 => 5,
@@ -3504,12 +3665,12 @@ impl VideoQosController {
 
     fn max_in_flight_wan_bytes(&self) -> usize {
         match self.quality_tier {
-            0 => 512 * 1024,
-            1 => 340 * 1024,
-            2 => 220 * 1024,
-            3 => 140 * 1024,
-            4 => 96 * 1024,
-            _ => 64 * 1024,
+            0 => 640 * 1024,
+            1 => 448 * 1024,
+            2 => 320 * 1024,
+            3 => 224 * 1024,
+            4 => 160 * 1024,
+            _ => 128 * 1024,
         }
     }
 
@@ -3566,7 +3727,7 @@ impl VideoQosController {
         now: Instant,
     ) {
         while let Some(&(_, oldest, _)) = self.in_flight.front() {
-            if now.saturating_duration_since(oldest) >= Duration::from_millis(850) {
+            if now.saturating_duration_since(oldest) >= Duration::from_millis(2400) {
                 self.in_flight.pop_front();
             } else {
                 break;
@@ -3585,8 +3746,8 @@ impl VideoQosController {
         } else {
             self.rtx_budget.refill(now, est_bps);
         }
-        // Immediate TCP send-buffer saturation detection: if `write_all` stalled >= 28ms,
-        // our encode rate exceeds bottleneck bandwidth right now — step down immediately!
+        // Immediate TCP send-buffer saturation detection: step down FPS/pacing tier WITHOUT
+        // forcing an IDR keyframe or lowering spatial resolution (coded resolution stays 1080p!).
         if self.preset == StreamQualityPreset::Auto && send_dur >= Duration::from_millis(28) {
             self.fec.on_sustained_overuse();
             let emergency = send_dur >= Duration::from_millis(65);
@@ -3596,7 +3757,6 @@ impl VideoQosController {
                 self.ceiling_tier = Some((prev.saturating_add(1), now));
                 self.consecutive_good = 0;
                 self.consecutive_bad = 0;
-                self.force_keyframe = true;
             }
         }
     }
@@ -3678,9 +3838,9 @@ impl VideoQosController {
                     let prev_tier = self.quality_tier;
                     let step = if severe_congestion { 2 } else { 1 };
                     self.quality_tier = (self.quality_tier + step).min(Self::MAX_TIER);
-                    // Remember equilibrium ceiling for 14s so we stop right below the bottleneck!
+                    // Brief 3s ceiling prevents immediate oscillation while allowing rapid FPS recovery;
+                    // NO forced IDR keyframe because coded resolution remains locked at crisp 1080p!
                     self.ceiling_tier = Some(((prev_tier + 1).min(Self::MAX_TIER), now));
-                    self.force_keyframe = true;
                 }
             }
         } else if healthy {
@@ -3700,10 +3860,9 @@ impl VideoQosController {
                 self.ceiling_tier = None;
             }
             let min_allowed_tier = active_ceiling.unwrap_or(0);
-            if self.consecutive_good >= 12 && self.quality_tier > min_allowed_tier {
+            if self.consecutive_good >= 6 && self.quality_tier > min_allowed_tier {
                 self.quality_tier -= 1;
                 self.consecutive_good = 0;
-                self.force_keyframe = true;
             }
         } else {
             self.consecutive_bad = 0;
@@ -3718,7 +3877,7 @@ impl VideoQosController {
             let active_bytes: usize = self
                 .in_flight
                 .iter()
-                .filter(|&&(_, ts, _)| now.saturating_duration_since(ts) < Duration::from_millis(750))
+                .filter(|&&(_, ts, _)| now.saturating_duration_since(ts) < Self::IN_FLIGHT_SAFETY_TIMEOUT)
                 .map(|&(_, _, b)| b)
                 .sum();
             if active_bytes < self.max_in_flight_wan_bytes()
@@ -3752,16 +3911,17 @@ impl VideoQosController {
         self.quality_tier
     }
 
-    /// Dynamically adapts FPS ceiling under slow networks so low bitrates spend bits on sharp text
-    /// instead of wasting macroblocks on 60 blurry frames per second!
+    /// Always-Crisp FPS Pacer: on slow or congested links, reduces frame transmission cadence
+    /// (`60 -> 45 -> 30 -> 20 -> 12 -> 8 FPS`) while holding spatial resolution at crisp 1080p+
+    /// so every delivered frame is 100% sharp and never blurry!
     pub fn effective_stream_fps(&self, requested_fps: u32, is_wan_or_relay: bool) -> u32 {
         let req = requested_fps.clamp(10, 144);
         match self.preset {
             StreamQualityPreset::Ultra => req,
             StreamQualityPreset::Balanced => req.min(60),
             StreamQualityPreset::Smooth => req.min(30),
-            StreamQualityPreset::Low => req.min(24),
-            StreamQualityPreset::UltraLow => req.min(16),
+            StreamQualityPreset::Low => req.min(18),
+            StreamQualityPreset::UltraLow => req.min(10),
             StreamQualityPreset::Auto => {
                 if !is_wan_or_relay {
                     match self.quality_tier {
@@ -3774,53 +3934,31 @@ impl VideoQosController {
                         0 => req.min(60),
                         1 => req.min(45),
                         2 => req.min(30),
-                        3 => req.min(25),
-                        4 => req.min(20),
-                        _ => req.min(15),
+                        3 => req.min(20),
+                        4 => req.min(12),
+                        _ => req.min(8),
                     }
                 }
             }
         }
     }
 
+    /// Always-Crisp Spatial Resolution Gate: NEVER downscales into blurry `360p`/`480p`/`540p`/`720p`
+    /// under poor networks. LAN uses native (`0`), WAN/Relay keeps crisp `1080p` (`1440p` for `Ultra`)
+    /// and waits for congested packets to finish delivering rather than sending blurry frames.
     pub fn target_max_height(
         &self,
         base_max_h: u32,
-        is_first: bool,
+        _is_first: bool,
         is_wan_or_relay: bool,
         is_h264: bool,
     ) -> u32 {
-        let tier_cap = if is_h264 {
-            if !is_wan_or_relay {
-                match self.quality_tier {
-                    0 | 1 => 0,
-                    2 => 1080,
-                    3 => 720,
-                    4 => 540,
-                    _ => 360,
-                }
-            } else {
-                match self.quality_tier {
-                    0 | 1 => 1080,
-                    2 => 900,
-                    3 => 720,
-                    4 => 540,
-                    _ => 360,
-                }
-            }
-        } else if is_first && is_wan_or_relay {
-            480
-        } else if is_wan_or_relay {
-            match self.quality_tier {
-                0 => 720,
-                1 => 540,
-                2 => 480,
-                3 => 400,
-                4 => 360,
-                _ => 288,
-            }
-        } else {
+        let tier_cap = if !is_wan_or_relay {
             0
+        } else if is_h264 {
+            1080
+        } else {
+            1080
         };
 
         let preset_cap = match self.preset {
@@ -3831,10 +3969,16 @@ impl VideoQosController {
                     0
                 }
             }
-            StreamQualityPreset::Balanced => 1080,
-            StreamQualityPreset::Smooth => 720,
-            StreamQualityPreset::Low => 480,
-            StreamQualityPreset::UltraLow => 360,
+            StreamQualityPreset::Balanced
+            | StreamQualityPreset::Smooth
+            | StreamQualityPreset::Low
+            | StreamQualityPreset::UltraLow => {
+                if is_wan_or_relay {
+                    1080
+                } else {
+                    0
+                }
+            }
             StreamQualityPreset::Auto => tier_cap,
         };
         let eff_cap = self.manual_max_height_px.unwrap_or(preset_cap);
@@ -3850,60 +3994,59 @@ impl VideoQosController {
         if let Some(manual) = self.manual_bitrate_bps {
             return manual;
         }
+        // Always-Crisp Per-Frame Sharpness Floor: keep bitrate >= 2.2–6.0 Mbps while lower tiers
+        // proportionally pace down `effective_stream_fps` (`60 -> 8 FPS`), ensuring high bits-per-frame
+        // (`QP <= 24`) so text and UI edges NEVER blur even on slow/high-RTT links!
         let raw_bps: u32 = match self.preset {
             StreamQualityPreset::Ultra => {
                 if is_lan && !is_relay {
                     16_000_000
                 } else {
-                    8_500_000
+                    9_000_000
                 }
             }
             StreamQualityPreset::Balanced => {
                 if is_lan && !is_relay {
-                    6_000_000
+                    8_000_000
                 } else {
-                    2_800_000
+                    4_500_000
                 }
             }
             StreamQualityPreset::Smooth => {
                 if is_lan && !is_relay {
-                    2_200_000
+                    5_000_000
                 } else {
-                    1_000_000
+                    3_200_000
                 }
             }
-            StreamQualityPreset::Low => 450_000,
-            StreamQualityPreset::UltraLow => 200_000,
+            StreamQualityPreset::Low => 2_600_000,
+            StreamQualityPreset::UltraLow => 2_200_000,
             StreamQualityPreset::Auto => {
                 if is_lan && !is_relay {
                     match self.quality_tier {
-                        0 => 12_000_000,
-                        1 => 7_000_000,
-                        2 => 4_000_000,
-                        3 => 2_000_000,
-                        4 => 950_000,
-                        _ => 400_000,
+                        0 => 14_000_000,
+                        1 => 9_000_000,
+                        2 => 6_000_000,
+                        3 => 4_200_000,
+                        4 => 3_200_000,
+                        _ => 2_600_000,
                     }
                 } else {
                     match self.quality_tier {
-                        0 => 5_000_000,
-                        1 => 3_200_000,
-                        2 => 1_900_000,
-                        3 => 1_100_000,
-                        4 => 580_000,
-                        _ => 260_000,
+                        0 => 6_000_000,
+                        1 => 4_500_000,
+                        2 => 3_500_000,
+                        3 => 2_800_000,
+                        4 => 2_400_000,
+                        _ => 2_200_000,
                     }
                 }
             }
         };
-        // Never clamp encoder bitrate against application-limited `ewma_goodput_bps`: when the screen
-        // is static or only cursor hover changes occur, `rx_bps` drops near 0 KB/s because 99% of
-        // macroblocks are P_SKIP — clamping against `rx_bps` starves the encoder the instant motion starts!
-        // Real bottleneck congestion is driven exclusively by BBR queue delay + socket backpressure + loss.
         if is_hevc {
-            ((u64::from(raw_bps) * 78) / 100).clamp(130_000, 32_000_000) as u32
+            ((u64::from(raw_bps) * 80) / 100).clamp(1_600_000, 32_000_000) as u32
         } else {
-            raw_bps.clamp(150_000, 35_000_000)
+            raw_bps.clamp(2_000_000, 35_000_000)
         }
     }
 }
@@ -4043,9 +4186,9 @@ mod tests {
         assert!(!qos.can_send(t0 + Duration::from_millis(75), false));
         // LAN direct remains unrestricted, and safety timeout unblocks lost ACKs
         assert!(qos.can_send(t0 + Duration::from_millis(75), true));
-        assert!(qos.can_send(t0 + Duration::from_millis(750), false));
+        assert!(qos.can_send(t0 + Duration::from_millis(2400), false));
 
-        // Enable H.264 mode -> expands pipelined WAN window to 10 in-flight frames
+        // Enable H.264 mode -> expands pipelined WAN window to 24 in-flight frames
         qos.set_h264_mode(true);
         assert!(qos.can_send(t0 + Duration::from_millis(75), false));
 
@@ -4061,7 +4204,7 @@ mod tests {
         );
         assert_eq!(qos.quality_tier(), 0);
 
-        // Consecutive genuinely congested ACKs step down tier, set ceiling memory, and trigger IDR
+        // Consecutive genuinely congested ACKs step down FPS pacing tier WITHOUT forcing IDR cascade or dropping 1080p!
         for seq in 7..=9 {
             let sent = t0 + Duration::from_millis(500 + u64::from(seq) * 20);
             qos.record_sent(seq, sent);
@@ -4076,10 +4219,14 @@ mod tests {
             );
         }
         assert!(qos.quality_tier() >= 1);
-        assert!(qos.take_force_keyframe());
-        assert!(qos.target_h264_bitrate_bps(true, false, false) <= 3_200_000);
+        assert!(
+            !qos.take_force_keyframe(),
+            "tier pacing adjustment must NEVER trigger an IDR congestion cascade when spatial resolution stays 1080p"
+        );
+        assert_eq!(qos.target_max_height(0, false, true, true), 1080);
+        assert!(qos.target_h264_bitrate_bps(true, false, false) >= 2_200_000);
 
-        // Steady 4G cellular RTT (~220ms baseline, <30ms jitter) recovers tier cleanly after ceiling TTL
+        // Steady 4G cellular RTT (~220ms baseline, <30ms jitter) recovers tier cleanly after 3s ceiling TTL
         let mut recovery_qos = VideoQosController::new();
         assert!(recovery_qos.take_force_keyframe());
         recovery_qos.set_h264_mode(true);
@@ -4097,9 +4244,8 @@ mod tests {
             );
         }
         assert!(recovery_qos.quality_tier() >= 1);
-        assert!(recovery_qos.take_force_keyframe());
         for i in 4..=15u32 {
-            let sent = t0 + Duration::from_secs(16) + Duration::from_millis(u64::from(i) * 30);
+            let sent = t0 + Duration::from_secs(5) + Duration::from_millis(u64::from(i) * 30);
             recovery_qos.record_sent(i, sent);
             recovery_qos.on_ack(
                 VideoFrameAck {
@@ -4125,18 +4271,23 @@ mod tests {
         );
         assert!(qos.take_force_keyframe());
 
-        // Manual quality presets (including UltraLow 360p ~200kbps & Low 480p ~450kbps) adjust cleanly
+        // Manual quality presets keep spatial resolution crisp (1080p+ on WAN) and adjust FPS + bitrate cleanly
         qos.apply_quality_preset(StreamQualityPreset::Ultra, None, None);
         assert!(qos.take_force_keyframe());
         assert_eq!(qos.target_h264_bitrate_bps(false, true, false), 16_000_000);
         qos.apply_quality_preset(StreamQualityPreset::Smooth, None, None);
         assert!(qos.take_force_keyframe());
-        assert_eq!(qos.target_max_height(0, false, true, true), 720);
+        assert_eq!(qos.target_max_height(0, false, true, true), 1080);
+        assert_eq!(qos.effective_stream_fps(60, true), 30);
         qos.apply_quality_preset(StreamQualityPreset::UltraLow, None, None);
-        assert_eq!(qos.target_max_height(0, false, true, true), 360);
-        assert_eq!(qos.target_h264_bitrate_bps(true, false, false), 200_000);
-        // HEVC uses ~22% fewer bits than H.264 for the same quality preset
-        assert!(qos.target_h264_bitrate_bps(true, false, true) < 170_000);
+        assert_eq!(qos.target_max_height(0, false, true, true), 1080);
+        assert_eq!(qos.effective_stream_fps(60, true), 10);
+        assert!(qos.target_h264_bitrate_bps(true, false, false) >= 2_200_000);
+        // HEVC uses ~20% fewer bits than H.264 for the same crisp quality preset
+        assert!(
+            qos.target_h264_bitrate_bps(true, false, true)
+                < qos.target_h264_bitrate_bps(true, false, false)
+        );
     }
 
     #[tokio::test]
@@ -4549,7 +4700,7 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(qos.quality_tier(), 1);
         assert_eq!(qos.target_max_height(0, false, true, true), 1080);
-        assert_eq!(qos.target_h264_bitrate_bps(true, false, false), 3_200_000);
+        assert_eq!(qos.target_h264_bitrate_bps(true, false, false), 4_500_000);
 
         // Simulate static screen / tiny hover P-frames where client receives only ~120 Kbps (`rx_kbps_div8 = 15`)
         for seq in 1..=8u32 {
@@ -4567,12 +4718,53 @@ mod tests {
             );
         }
 
-        // Moving the mouse immediately afterward MUST retain full 3.2 Mbps / 5.0 Mbps @ 1080p clarity!
+        // Moving the mouse immediately afterward MUST retain full >= 4.5 Mbps @ 1080p clarity!
         assert!(qos.quality_tier() <= 1);
         assert_eq!(qos.target_max_height(0, false, true, true), 1080);
         assert!(
-            qos.target_h264_bitrate_bps(true, false, false) >= 3_200_000,
-            "idle rx_bps must never starve encoder bitrate below 3.2 Mbps on mouse movement"
+            qos.target_h264_bitrate_bps(true, false, false) >= 4_500_000,
+            "idle rx_bps must never starve encoder bitrate below 4.5 Mbps on mouse movement"
+        );
+    }
+
+    #[test]
+    fn poor_network_holds_and_paces_fps_without_ever_blurring_resolution_or_bitrate() {
+        let mut qos = VideoQosController::new_for_link(true);
+        qos.set_h264_mode(true);
+        let t0 = Instant::now();
+        let _ = qos.take_force_keyframe();
+
+        // Simulate severe congestion driving QoS all the way to MAX_TIER (5)
+        for step in 1..=5u32 {
+            let ts = t0 + Duration::from_millis(u64::from(step) * 100);
+            qos.record_sent_with_backpressure(step, 48 * 1024, Duration::from_millis(90), ts);
+        }
+        assert_eq!(qos.quality_tier(), 5);
+        // Zero-Blur Contract: even at worst Tier 5, resolution stays 1080p and bitrate >= 2.2 Mbps,
+        // while FPS paces down to 8 FPS and in-flight window holds after 3 unacked frames!
+        assert_eq!(qos.target_max_height(0, false, true, true), 1080);
+        assert_eq!(qos.target_max_height(0, false, true, false), 1080);
+        assert!(qos.target_h264_bitrate_bps(true, false, false) >= 2_200_000);
+        assert_eq!(qos.effective_stream_fps(60, true), 8);
+        assert!(!qos.has_pending_keyframe_request());
+
+        // Establish peer ACK support and verify host pauses sending once 3 crisp frames are in flight
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 5,
+                render_delay_ms: 20,
+                ..Default::default()
+            },
+            t0 + Duration::from_millis(650),
+        );
+        for seq in 6..=8u32 {
+            let ts = t0 + Duration::from_millis(700 + u64::from(seq) * 20);
+            assert!(qos.can_send(ts, false));
+            qos.record_sent_with_backpressure(seq, 24 * 1024, Duration::ZERO, ts);
+        }
+        assert!(
+            !qos.can_send(t0 + Duration::from_millis(900), false),
+            "congested link must hold new frames while 3 crisp frames are still in flight"
         );
     }
 }
