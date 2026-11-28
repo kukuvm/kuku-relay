@@ -326,7 +326,6 @@ fn resolve_target_dir(destination: &str, apps_subpath: &str) -> Result<PathBuf, 
     Ok(dir)
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn home_dir() -> Result<PathBuf, String> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
