@@ -528,6 +528,7 @@ pub async fn connect_host_to_relay_ws_with_paired_notify(
     let (stream, leftover) = client_ws_connect(relay_ws_url, "/")
         .await
         .map_err(|e| format!("failed to dial relay tunnel: {e}"))?;
+    let relay_udp_mux = crate::udp_fast::HostUdpMux::connect_relay_outbound(relay_ws_url);
     serve_krp_ws_stream(
         stream,
         leftover,
@@ -539,7 +540,7 @@ pub async fn connect_host_to_relay_ws_with_paired_notify(
         policy_override,
         None,
         on_paired,
-        None,
+        relay_udp_mux,
     )
     .await
     .map_err(|e| format!("relay KRP session ended: {e}"))
@@ -971,7 +972,17 @@ async fn serve_krp_ws_stream(
                     .await;
                     if !was_auth && authenticated {
                         if let Some(ref mux) = udp_mux {
-                            let (ukey, _sid, ukey_hex) = crate::udp_fast::generate_udp_session_key();
+                            let (ukey, _sid, ukey_hex, advertised_port) = match mux.relay_info.as_ref() {
+                                Some((rsid, rport)) => {
+                                    let (k, s, h) =
+                                        crate::udp_fast::generate_relay_udp_session_key(rsid);
+                                    (k, s, h, *rport)
+                                }
+                                None => {
+                                    let (k, s, h) = crate::udp_fast::generate_udp_session_key();
+                                    (k, s, h, mux.local_port)
+                                }
+                            };
                             if let Ok((uhandle, urx)) = mux.register_session(&ukey) {
                                 udp_inbound_rx = Some(urx);
                                 let _ = ctrl_tx.send(ServerCtrlOutbound::AttachUdp {
@@ -984,7 +995,7 @@ async fn serve_krp_ws_stream(
                                         ..
                                     } = msg
                                     {
-                                        *udp_port = Some(mux.local_port);
+                                        *udp_port = Some(advertised_port);
                                         *udp_key_hex = Some(ukey_hex.clone());
                                     }
                                 }
@@ -2900,9 +2911,9 @@ impl VideoQosController {
             ewma_goodput_bps: None,
             consecutive_bad: 0,
             consecutive_good: 0,
-            // Start WAN/Relay conservatively at Tier 2 (720p ~1.1 Mbps) so first frames arrive in
-            // <50ms without choking slow mobile/relay links, then ramp up or down to equilibrium!
-            quality_tier: if is_wan_or_relay { 2 } else { 0 },
+            // Start WAN/Relay conservatively at Tier 3 (540p ~550 Kbps, 25 FPS) so initial IDR frames
+            // cross slow cellular/relay links in <100ms, then ramp smoothly up or down to equilibrium!
+            quality_tier: if is_wan_or_relay { 3 } else { 0 },
             ceiling_tier: None,
             preset: StreamQualityPreset::Auto,
             manual_max_height_px: None,
@@ -2934,7 +2945,7 @@ impl VideoQosController {
             StreamQualityPreset::UltraLow => 5,
             StreamQualityPreset::Auto => {
                 if is_wan_or_relay {
-                    2
+                    3
                 } else {
                     0
                 }
@@ -2954,18 +2965,26 @@ impl VideoQosController {
 
     fn max_in_flight_wan(&self) -> usize {
         if self.h264_active {
-            match self.quality_tier {
-                0 | 1 => 10,
-                2 | 3 => 7,
-                4 => 5,
-                _ => 4,
-            }
+            // Never choke zero-B-frame H.264/HEVC on high-RTT relay/VPN links (e.g. 500–700ms base RTT)
+            // with a tiny frame-count window; byte BDP + 2-slot socket backpressure pace congestion!
+            48
         } else {
             match self.quality_tier {
                 0 | 1 => 5,
                 2 | 3 => 3,
                 _ => 2,
             }
+        }
+    }
+
+    fn max_in_flight_wan_bytes(&self) -> usize {
+        match self.quality_tier {
+            0 => 512 * 1024,
+            1 => 340 * 1024,
+            2 => 220 * 1024,
+            3 => 140 * 1024,
+            4 => 96 * 1024,
+            _ => 64 * 1024,
         }
     }
 
@@ -3004,13 +3023,20 @@ impl VideoQosController {
         send_dur: Duration,
         now: Instant,
     ) {
-        if self.in_flight.len() >= 16 {
+        while let Some(&(_, oldest, _)) = self.in_flight.front() {
+            if now.saturating_duration_since(oldest) >= Duration::from_millis(850) {
+                self.in_flight.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.in_flight.len() >= 64 {
             self.in_flight.pop_front();
         }
         self.in_flight.push_back((seq, now, sent_bytes));
-        // Immediate TCP send-buffer saturation detection: if `write_all` stalled >= 35ms,
+        // Immediate TCP send-buffer saturation detection: if `write_all` stalled >= 28ms,
         // our encode rate exceeds bottleneck bandwidth right now — step down immediately!
-        if self.preset == StreamQualityPreset::Auto && send_dur >= Duration::from_millis(35) {
+        if self.preset == StreamQualityPreset::Auto && send_dur >= Duration::from_millis(28) {
             if self.quality_tier < Self::MAX_TIER {
                 let prev = self.quality_tier;
                 self.quality_tier = (self.quality_tier + 1).min(Self::MAX_TIER);
@@ -3067,15 +3093,15 @@ impl VideoQosController {
         self.baseline_rtt_ms = Some(baseline);
         let queue_delay_ms = (rtt_ms - baseline).max(0.0);
 
-        let congested = queue_delay_ms > 115.0
-            || rtt_ms > 750.0
-            || ack.render_delay_ms > 95
-            || ack.jitter_ms > 90;
-        let severe_congestion = queue_delay_ms > 260.0 || rtt_ms > 1100.0 || ack.jitter_ms > 180;
+        // Measure congestion strictly from standing queue growth above `baseline_rtt_ms` (BBR-style),
+        // never punishing high geographic/VPN base propagation RTT (e.g. 500–650ms CN2/VPN routes).
+        let congested = queue_delay_ms > 110.0
+            || ack.render_delay_ms > 90
+            || ack.jitter_ms > 85;
+        let severe_congestion = queue_delay_ms > 240.0 || ack.jitter_ms > 170;
         let healthy = queue_delay_ms < 45.0
-            && rtt_ms < 520.0
             && ack.render_delay_ms <= 45
-            && ack.jitter_ms <= 40;
+            && ack.jitter_ms <= 45;
 
         if congested {
             self.consecutive_good = 0;
@@ -3117,7 +3143,19 @@ impl VideoQosController {
         if is_lan_direct || !self.peer_supports_ack || self.force_keyframe {
             return true;
         }
-        if self.in_flight.len() < self.max_in_flight_wan() {
+        if self.h264_active {
+            let active_bytes: usize = self
+                .in_flight
+                .iter()
+                .filter(|&&(_, ts, _)| now.saturating_duration_since(ts) < Duration::from_millis(750))
+                .map(|&(_, _, b)| b)
+                .sum();
+            if active_bytes < self.max_in_flight_wan_bytes()
+                && self.in_flight.len() < self.max_in_flight_wan()
+            {
+                return true;
+            }
+        } else if self.in_flight.len() < self.max_in_flight_wan() {
             return true;
         }
         match self.in_flight.front() {

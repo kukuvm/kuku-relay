@@ -131,9 +131,16 @@ pub fn save_persisted_runtime_state(path: &Path, st: &RelayPersistedRuntimeState
 }
 
 struct PendingSession {
-    host_slot: Option<oneshot::Sender<WebSocket>>,
-    controller_ws: Option<WebSocket>,
+    host_slot: Option<oneshot::Sender<(WebSocket, String)>>,
+    controller_ws: Option<(WebSocket, String)>,
     created_at_ms: u64,
+}
+
+struct RelayUdpPair {
+    host_bind_mac: [u8; 16],
+    ctrl_bind_mac: [u8; 16],
+    host_addr: Option<SocketAddr>,
+    ctrl_addr: Option<SocketAddr>,
 }
 
 pub struct RelayState {
@@ -159,6 +166,7 @@ pub struct RelayState {
     port_watch_tx: watch::Sender<u16>,
     restart_watch_tx: watch::Sender<bool>,
     session_shards: Vec<AsyncMutex<HashMap<String, VecDeque<PendingSession>>>>,
+    udp_shards: Vec<RwLock<HashMap<u64, RelayUdpPair>>>,
     jti_shards: Vec<AsyncMutex<HashMap<String, u64>>>,
     ip_auth_shards: Vec<AsyncMutex<HashMap<String, (u32, Instant)>>>,
 }
@@ -192,6 +200,9 @@ impl RelayState {
 
         let session_shards = (0..SHARD_COUNT)
             .map(|_| AsyncMutex::new(HashMap::new()))
+            .collect();
+        let udp_shards = (0..SHARD_COUNT)
+            .map(|_| RwLock::new(HashMap::new()))
             .collect();
         let jti_shards = (0..SHARD_COUNT)
             .map(|_| AsyncMutex::new(HashMap::new()))
@@ -227,6 +238,7 @@ impl RelayState {
             port_watch_tx,
             restart_watch_tx,
             session_shards,
+            udp_shards,
             jti_shards,
             ip_auth_shards,
         });
@@ -649,12 +661,131 @@ pub fn tune_accepted_tcp_stream(stream: &mut tokio::net::TcpStream) {
     let _ = sock_ref.set_tcp_keepalive(&ka);
 }
 
+pub fn bind_tuned_udp_socket(bind_addr: SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
+    let domain = if bind_addr.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    let _ = sock.set_reuse_address(true);
+    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    sock.set_nonblocking(true)?;
+    sock.bind(&bind_addr.into())?;
+    let std_udp: std::net::UdpSocket = sock.into();
+    tokio::net::UdpSocket::from_std(std_udp)
+}
+
+async fn pump_udp_relay(
+    udp: tokio::net::UdpSocket,
+    state: Arc<RelayState>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    use kuku_remote::udp_fast::{
+        KRP_UDP_MAGIC, UDP_PKT_CTRL_INPUT, UDP_PKT_PROBE, UDP_PKT_PROBE_ACK, UDP_PKT_RELAY_BIND,
+        UDP_PKT_RELAY_BIND_ACK, UDP_PKT_VIDEO_FRAG,
+    };
+    let mut buf = [0u8; 2048];
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop_rx.changed() => break,
+            res = udp.recv_from(&mut buf) => {
+                let Ok((n, src_addr)) = res else {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                };
+                if n < 28 || n > 1480 || buf[0..2] != KRP_UDP_MAGIC {
+                    continue;
+                }
+                let kind = buf[2];
+                let dir = buf[3];
+                let Ok(sid_bytes) = <[u8; 8]>::try_from(&buf[4..12]) else {
+                    continue;
+                };
+                let udp_sid = u64::from_le_bytes(sid_bytes);
+                let sidx = (udp_sid as usize) & (SHARD_COUNT - 1);
+
+                if kind == UDP_PKT_RELAY_BIND {
+                    if n != 36 {
+                        continue;
+                    }
+                    let mut ack_ok = false;
+                    if let Ok(mut guard) = state.udp_shards[sidx].write() {
+                        if let Some(pair) = guard.get_mut(&udp_sid) {
+                            if dir == 1 && constant_time_eq(&buf[20..36], &pair.host_bind_mac) {
+                                pair.host_addr = Some(src_addr);
+                                ack_ok = true;
+                            } else if dir == 0 && constant_time_eq(&buf[20..36], &pair.ctrl_bind_mac) {
+                                pair.ctrl_addr = Some(src_addr);
+                                ack_ok = true;
+                            }
+                        }
+                    }
+                    if ack_ok {
+                        let mut ack = [0u8; 20];
+                        ack[0..2].copy_from_slice(&KRP_UDP_MAGIC);
+                        ack[2] = UDP_PKT_RELAY_BIND_ACK;
+                        ack[3] = if dir == 1 { 0 } else { 1 };
+                        ack[4..20].copy_from_slice(&buf[4..20]);
+                        let _ = udp.send_to(&ack, src_addr).await;
+                    }
+                    continue;
+                }
+
+                if !matches!(
+                    kind,
+                    UDP_PKT_PROBE | UDP_PKT_PROBE_ACK | UDP_PKT_CTRL_INPUT | UDP_PKT_VIDEO_FRAG
+                ) {
+                    continue;
+                }
+
+                let dst_opt: Option<SocketAddr> = state.udp_shards[sidx]
+                    .read()
+                    .ok()
+                    .and_then(|guard| {
+                        let pair = guard.get(&udp_sid)?;
+                        if dir == 0 && pair.ctrl_addr == Some(src_addr) {
+                            pair.host_addr
+                        } else if dir == 1 && pair.host_addr == Some(src_addr) {
+                            pair.ctrl_addr
+                        } else {
+                            None
+                        }
+                    });
+
+                if let Some(dst_addr) = dst_opt {
+                    let len = n as u64;
+                    state.total_bytes_relayed.fetch_add(len, Ordering::Relaxed);
+                    if dir == 1 {
+                        state.tx_bytes_total.fetch_add(len, Ordering::Relaxed);
+                    } else {
+                        state.rx_bytes_total.fetch_add(len, Ordering::Relaxed);
+                    }
+                    let _ = udp.send_to(&buf[..n], dst_addr).await;
+                }
+            }
+        }
+    }
+}
+
 fn spawn_listener_worker(
     listener: tokio::net::TcpListener,
     state: Arc<RelayState>,
 ) -> std::io::Result<(u16, oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
     use axum::serve::ListenerExt;
-    let actual_port = listener.local_addr()?.port();
+    let bound_sock = listener.local_addr()?;
+    let actual_port = bound_sock.port();
+    let (udp_stop_tx, udp_stop_rx) = watch::channel(false);
+    let mut udp_task_opt: Option<tokio::task::JoinHandle<()>> = None;
+    if let Ok(udp_sock) = bind_tuned_udp_socket(bound_sock) {
+        udp_task_opt = Some(tokio::spawn(pump_udp_relay(
+            udp_sock,
+            Arc::clone(&state),
+            udp_stop_rx,
+        )));
+    }
     let app = build_relay_router(state);
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let handle = tokio::spawn(async move {
@@ -664,8 +795,12 @@ fn spawn_listener_worker(
         )
         .with_graceful_shutdown(async move {
             let _ = stop_rx.await;
+            let _ = udp_stop_tx.send(true);
         })
         .await;
+        if let Some(ut) = udp_task_opt {
+            ut.abort();
+        }
     });
     Ok((actual_port, stop_tx, handle))
 }
@@ -1057,12 +1192,13 @@ async fn ws_relay_upgrade(
 
     let sid_owned = clean_sid.to_owned();
     let role_owned = role.to_owned();
+    let tok_owned = q.token.trim().to_owned();
     ws.write_buffer_size(256 * 1024)
         .max_write_buffer_size(4 * 1024 * 1024)
         .max_frame_size(4 * 1024 * 1024)
         .max_message_size(16 * 1024 * 1024)
         .on_upgrade(move |socket| {
-            handle_relay_pair(socket, state, sid_owned, role_owned, max_kbps)
+            handle_relay_pair(socket, state, sid_owned, role_owned, tok_owned, max_kbps)
         })
 }
 
@@ -1071,6 +1207,7 @@ async fn handle_relay_pair(
     state: Arc<RelayState>,
     session_id: String,
     role: String,
+    ws_token: String,
     max_kbps: u32,
 ) {
     let sidx = shard_idx(&session_id);
@@ -1078,15 +1215,15 @@ async fn handle_relay_pair(
         let mut guard = state.session_shards[sidx].lock().await;
         let now = now_epoch_ms();
         if role == "controller" {
-            let mut sock_opt = Some(socket);
+            let mut sock_opt = Some((socket, ws_token));
             if let Some(queue) = guard.get_mut(&session_id) {
                 while queue.front().is_some_and(|e| e.host_slot.is_some()) {
                     let Some(mut entry) = queue.pop_front() else {
                         break;
                     };
                     if let Some(host_tx) = entry.host_slot.take() {
-                        if let Some(sock) = sock_opt.take() {
-                            match host_tx.send(sock) {
+                        if let Some(pair_item) = sock_opt.take() {
+                            match host_tx.send(pair_item) {
                                 Ok(()) => break,
                                 Err(returned) => {
                                     sock_opt = Some(returned);
@@ -1099,12 +1236,12 @@ async fn handle_relay_pair(
                     guard.remove(&session_id);
                 }
             }
-            if let Some(sock) = sock_opt {
+            if let Some(pair_item) = sock_opt {
                 let q = guard.entry(session_id.clone()).or_default();
                 if q.len() < 32 {
                     q.push_back(PendingSession {
                         host_slot: None,
-                        controller_ws: Some(sock),
+                        controller_ws: Some(pair_item),
                         created_at_ms: now,
                     });
                 }
@@ -1125,8 +1262,8 @@ async fn handle_relay_pair(
                     guard.remove(&session_id);
                 }
             }
-            if let Some(ctrl_ws) = popped_ctrl {
-                Some((socket, ctrl_ws))
+            if let Some((ctrl_ws, ctrl_tok)) = popped_ctrl {
+                Some((socket, ws_token, ctrl_ws, ctrl_tok))
             } else {
                 let (tx, rx) = oneshot::channel();
                 let q = guard.entry(session_id.clone()).or_default();
@@ -1140,7 +1277,7 @@ async fn handle_relay_pair(
                 });
                 drop(guard);
                 let res = match tokio::time::timeout(Duration::from_secs(90), rx).await {
-                    Ok(Ok(ctrl_ws)) => Some((socket, ctrl_ws)),
+                    Ok(Ok((ctrl_ws, ctrl_tok))) => Some((socket, ws_token, ctrl_ws, ctrl_tok)),
                     _ => None,
                 };
                 if res.is_none() {
@@ -1157,11 +1294,34 @@ async fn handle_relay_pair(
         }
     };
 
-    let Some((host_ws, ctrl_ws)) = peer_opt else {
+    let Some((host_ws, host_tok, ctrl_ws, ctrl_tok)) = peer_opt else {
         return;
     };
 
-    bridge_two_ws(host_ws, ctrl_ws, state, max_kbps).await;
+    bridge_two_ws(
+        host_ws,
+        ctrl_ws,
+        state,
+        &session_id,
+        &host_tok,
+        &ctrl_tok,
+        max_kbps,
+    )
+    .await;
+}
+
+struct RelayUdpRouteGuard<'a> {
+    state: &'a RelayState,
+    udp_sid: u64,
+}
+
+impl Drop for RelayUdpRouteGuard<'_> {
+    fn drop(&mut self) {
+        let sidx = (self.udp_sid as usize) & (SHARD_COUNT - 1);
+        if let Ok(mut g) = self.state.udp_shards[sidx].write() {
+            g.remove(&self.udp_sid);
+        }
+    }
 }
 
 struct ActiveSessionGuard<'a>(&'a AtomicUsize);
@@ -1333,10 +1493,33 @@ async fn bridge_two_ws(
     host_ws: WebSocket,
     ctrl_ws: WebSocket,
     state: Arc<RelayState>,
+    session_id: &str,
+    host_tok: &str,
+    ctrl_tok: &str,
     max_kbps: u32,
 ) {
     state.active_sessions.fetch_add(1, Ordering::Relaxed);
     let _active_guard = ActiveSessionGuard(&state.active_sessions);
+
+    let udp_sid = kuku_remote::udp_fast::derive_relay_udp_session_id(session_id);
+    let host_bind_mac = kuku_remote::udp_fast::derive_relay_udp_bind_mac(true, session_id, host_tok);
+    let ctrl_bind_mac = kuku_remote::udp_fast::derive_relay_udp_bind_mac(false, session_id, ctrl_tok);
+    let sidx = (udp_sid as usize) & (SHARD_COUNT - 1);
+    if let Ok(mut g) = state.udp_shards[sidx].write() {
+        g.insert(
+            udp_sid,
+            RelayUdpPair {
+                host_bind_mac,
+                ctrl_bind_mac,
+                host_addr: None,
+                ctrl_addr: None,
+            },
+        );
+    }
+    let _udp_guard = RelayUdpRouteGuard {
+        state: &state,
+        udp_sid,
+    };
 
     let (host_tx, host_rx) = host_ws.split();
     let (ctrl_tx, ctrl_rx) = ctrl_ws.split();
@@ -1879,5 +2062,144 @@ mod tests {
         .expect("12 interactive pointer packets must bypass narrow relay limiter");
         assert!(t0.elapsed() < Duration::from_millis(300));
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn authenticated_krp_udp_relays_end_to_end_and_drops_spoofed_packets() {
+        use kuku_remote::udp_fast::{
+            KrpUdpCipher, UDP_PKT_PROBE_ACK, UDP_PKT_RELAY_BIND_ACK, UDP_PKT_VIDEO_FRAG,
+            UdpVideoReassembler, build_relay_bind_datagram, derive_relay_udp_bind_mac,
+            fragment_and_seal_video_frame, generate_relay_udp_session_key, open_host_datagram,
+            seal_client_probe,
+        };
+
+        let authority = SigningKey::from_bytes(&[12u8; 32]);
+        let auth_pub_hex = hex_encode(&authority.verifying_key().to_bytes());
+        let now = now_epoch_ms();
+        let mut cert = OfficialRelayNodeCert {
+            node_id: "udp-edge-01".into(),
+            display_name: "UDP Edge".into(),
+            region: "cn-hk".into(),
+            ws_url: "ws://127.0.0.1:0".into(),
+            node_pubkey_hex: "cc".repeat(32),
+            issued_at_ms: now.saturating_sub(1_000),
+            expires_at_ms: now + 60_000,
+            signature_hex: String::new(),
+        };
+        cert.signature_hex =
+            hex_encode(&authority.sign(cert.canonical_payload().as_bytes()).to_bytes());
+        let state = RelayState::try_new(RelayServerConfig {
+            official_authority_pubkey_hex: auth_pub_hex,
+            official_node_secret: "udp-secret".into(),
+            official_node_cert: cert,
+        })
+        .unwrap();
+
+        let listener = bind_tuned_tcp_listener("127.0.0.1:0").unwrap();
+        let (port, stop_tx, _handle) = spawn_listener_worker(listener, Arc::clone(&state)).unwrap();
+
+        let sid = "s-udp-relay-1";
+        let host_tok = sign_test_ticket(sid, "host", 0, now + 30_000, Some("jh-u"), "udp-secret");
+        let ctrl_tok =
+            sign_test_ticket(sid, "controller", 0, now + 30_000, Some("jc-u"), "udp-secret");
+        let base_ws = format!("ws://127.0.0.1:{port}");
+        let (_host_ws, _) =
+            client_ws_connect(&base_ws, &format!("/v1/relay/{sid}?role=host&token={host_tok}"))
+                .await
+                .unwrap();
+        let (_ctrl_ws, _) = client_ws_connect(
+            &base_ws,
+            &format!("/v1/relay/{sid}?role=controller&token={ctrl_tok}"),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let relay_udp_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let host_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ctrl_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let attacker_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let (e2ee_udp_key, udp_sid, _) = generate_relay_udp_session_key(sid);
+        let host_cipher = KrpUdpCipher::new(&e2ee_udp_key).unwrap();
+        let ctrl_cipher = KrpUdpCipher::new(&e2ee_udp_key).unwrap();
+
+        // 1. Spoofed bind with wrong MAC must be silently ignored (zero reply)
+        let bad_bind = build_relay_bind_datagram(true, udp_sid, 1, &[0xAA; 16]);
+        attacker_udp.send_to(&bad_bind, relay_udp_addr).await.unwrap();
+        let mut tmp = [0u8; 2048];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), attacker_udp.recv_from(&mut tmp))
+                .await
+                .is_err()
+        );
+
+        // 2. Genuine Host & Controller bind via ticket-derived MACs
+        let host_mac = derive_relay_udp_bind_mac(true, sid, &host_tok);
+        let ctrl_mac = derive_relay_udp_bind_mac(false, sid, &ctrl_tok);
+        host_udp
+            .send_to(&build_relay_bind_datagram(true, udp_sid, 1, &host_mac), relay_udp_addr)
+            .await
+            .unwrap();
+        let (hn, _) = tokio::time::timeout(Duration::from_secs(1), host_udp.recv_from(&mut tmp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tmp[2], UDP_PKT_RELAY_BIND_ACK);
+        assert_eq!(hn, 20);
+
+        ctrl_udp
+            .send_to(&build_relay_bind_datagram(false, udp_sid, 1, &ctrl_mac), relay_udp_addr)
+            .await
+            .unwrap();
+        let (cn, _) = tokio::time::timeout(Duration::from_secs(1), ctrl_udp.recv_from(&mut tmp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tmp[2], UDP_PKT_RELAY_BIND_ACK);
+        assert_eq!(cn, 20);
+
+        // 3. End-to-end encrypted probe + fragmented HEVC video frame relayed over UDP
+        let probe = seal_client_probe(&ctrl_cipher, 777).unwrap();
+        ctrl_udp.send_to(&probe, relay_udp_addr).await.unwrap();
+        let (pn, _) = tokio::time::timeout(Duration::from_secs(1), host_udp.recv_from(&mut tmp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&tmp[..pn], probe.as_slice());
+
+        let ack = host_cipher
+            .seal_datagram(UDP_PKT_PROBE_ACK, 1, &777u64.to_le_bytes())
+            .unwrap();
+        host_udp.send_to(&ack, relay_udp_addr).await.unwrap();
+        let (an, _) = tokio::time::timeout(Duration::from_secs(1), ctrl_udp.recv_from(&mut tmp))
+            .await
+            .unwrap()
+            .unwrap();
+        let (akind, aplain) = open_host_datagram(&ctrl_cipher, &tmp[..an]).unwrap();
+        assert_eq!(akind, UDP_PKT_PROBE_ACK);
+        assert_eq!(&aplain, &777u64.to_le_bytes());
+
+        let video_payload: Vec<u8> = (0..2500).map(|i| (i % 251) as u8).collect();
+        let frags = fragment_and_seal_video_frame(&host_cipher, 9, &video_payload).unwrap();
+        for f in &frags {
+            host_udp.send_to(f, relay_udp_addr).await.unwrap();
+        }
+        let mut reasm = UdpVideoReassembler::default();
+        let mut assembled = None;
+        for _ in 0..frags.len() {
+            let (vn, _) = tokio::time::timeout(Duration::from_secs(1), ctrl_udp.recv_from(&mut tmp))
+                .await
+                .unwrap()
+                .unwrap();
+            let (vkind, vplain) = open_host_datagram(&ctrl_cipher, &tmp[..vn]).unwrap();
+            assert_eq!(vkind, UDP_PKT_VIDEO_FRAG);
+            if let (Some(done), _) = reasm.push_fragment(&vplain, Instant::now()) {
+                assembled = Some(done);
+            }
+        }
+        assert_eq!(assembled.unwrap(), video_payload);
+
+        let _ = stop_tx.send(());
     }
 }
