@@ -26,8 +26,110 @@ pub const OP_INPUT_WHEEL_SCROLL: u8 = 0x07;
 pub const OP_CURSOR_SHAPE_SYNC: u8 = 0x08;
 /// Downstream video frame packet (`ch-video`).
 pub const OP_VIDEO_FRAME: u8 = 0x10;
+/// Upstream video frame acknowledgement & keyframe request (`ch-video` QoS feedback).
+pub const OP_VIDEO_ACK: u8 = 0x11;
+/// Flag bit in `VideoFrameAck::flags` requesting an immediate keyframe (IDR / full frame).
+pub const VIDEO_ACK_FLAG_REQUEST_KEYFRAME: u8 = 0x01;
 
 pub const VIDEO_HEADER_LEN: usize = 24;
+pub const VIDEO_ACK_LEN: usize = 8;
+pub const CURSOR_SHAPE_LEN: usize = 7;
+
+/// Standard remote desktop cursor shape identifier (`OP_CURSOR_SHAPE_SYNC = 0x08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorShapeKind {
+    #[default]
+    Default = 0,
+    Pointer = 1,
+    Text = 2,
+    Crosshair = 3,
+    Grab = 4,
+    Grabbing = 5,
+    EwResize = 6,
+    NsResize = 7,
+    NwseResize = 8,
+    NeswResize = 9,
+    NotAllowed = 10,
+    Wait = 11,
+    Hidden = 12,
+}
+
+impl CursorShapeKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Default),
+            1 => Some(Self::Pointer),
+            2 => Some(Self::Text),
+            3 => Some(Self::Crosshair),
+            4 => Some(Self::Grab),
+            5 => Some(Self::Grabbing),
+            6 => Some(Self::EwResize),
+            7 => Some(Self::NsResize),
+            8 => Some(Self::NwseResize),
+            9 => Some(Self::NeswResize),
+            10 => Some(Self::NotAllowed),
+            11 => Some(Self::Wait),
+            12 => Some(Self::Hidden),
+            _ => None,
+        }
+    }
+
+    pub fn as_css_cursor(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Pointer => "pointer",
+            Self::Text => "text",
+            Self::Crosshair => "crosshair",
+            Self::Grab => "grab",
+            Self::Grabbing => "grabbing",
+            Self::EwResize => "ew-resize",
+            Self::NsResize => "ns-resize",
+            Self::NwseResize => "nwse-resize",
+            Self::NeswResize => "nesw-resize",
+            Self::NotAllowed => "not-allowed",
+            Self::Wait => "wait",
+            Self::Hidden => "none",
+        }
+    }
+}
+
+/// Compact 7-byte downstream cursor shape sync packet (`OP_CURSOR_SHAPE_SYNC = 0x08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CursorShapeSync {
+    pub shape: CursorShapeKind,
+    pub visible: bool,
+    pub hot_x: u16,
+    pub hot_y: u16,
+}
+
+impl CursorShapeSync {
+    pub fn encode(&self) -> [u8; CURSOR_SHAPE_LEN] {
+        let mut out = [0u8; CURSOR_SHAPE_LEN];
+        out[0] = OP_CURSOR_SHAPE_SYNC;
+        out[1] = self.shape as u8;
+        out[2] = u8::from(self.visible);
+        out[3..5].copy_from_slice(&self.hot_x.to_le_bytes());
+        out[5..7].copy_from_slice(&self.hot_y.to_le_bytes());
+        out
+    }
+
+    pub fn decode(packet: &[u8]) -> Result<Self, KrpError> {
+        if packet.len() < CURSOR_SHAPE_LEN || packet[0] != OP_CURSOR_SHAPE_SYNC {
+            return Err(KrpError::InvalidWirePacket(
+                "invalid cursor shape sync packet".into(),
+            ));
+        }
+        let shape = CursorShapeKind::from_u8(packet[1]).unwrap_or(CursorShapeKind::Default);
+        Ok(Self {
+            shape,
+            visible: packet[2] != 0,
+            hot_x: u16::from_le_bytes([packet[3], packet[4]]),
+            hot_y: u16::from_le_bytes([packet[5], packet[6]]),
+        })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -77,6 +179,8 @@ pub enum VideoFrameCodec {
     H264AnnexB = 3,
     HevcAnnexB = 4,
     Png = 5,
+    ZlibRgb565 = 6,
+    ZlibRgb565Delta = 7,
 }
 
 impl VideoFrameCodec {
@@ -87,6 +191,8 @@ impl VideoFrameCodec {
             3 => Some(Self::H264AnnexB),
             4 => Some(Self::HevcAnnexB),
             5 => Some(Self::Png),
+            6 => Some(Self::ZlibRgb565),
+            7 => Some(Self::ZlibRgb565Delta),
             _ => None,
         }
     }
@@ -382,5 +488,41 @@ impl VideoFrameHeader {
             },
             &body[..payload_len as usize],
         ))
+    }
+}
+
+/// Compact 8-byte upstream video acknowledgement (`OP_VIDEO_ACK = 0x11`) inspired by RustDesk
+/// `video_qos`: lets the host track exact in-flight frames, measure RTT delay baseline, adapt
+/// bitrate/resolution before TCP buffers bloat, and serve instant IDR keyframe requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoFrameAck {
+    pub acked_seq: u32,
+    pub flags: u8,
+    pub render_delay_ms: u16,
+}
+
+impl VideoFrameAck {
+    pub fn encode(&self) -> [u8; VIDEO_ACK_LEN] {
+        let mut out = [0u8; VIDEO_ACK_LEN];
+        out[0] = OP_VIDEO_ACK;
+        out[1..5].copy_from_slice(&self.acked_seq.to_le_bytes());
+        out[5] = self.flags;
+        out[6..8].copy_from_slice(&self.render_delay_ms.to_le_bytes());
+        out
+    }
+
+    pub fn decode(packet: &[u8]) -> Result<Self, KrpError> {
+        if packet.len() < VIDEO_ACK_LEN || packet[0] != OP_VIDEO_ACK {
+            return Err(KrpError::InvalidWirePacket("invalid video frame ack packet".into()));
+        }
+        Ok(Self {
+            acked_seq: u32::from_le_bytes([packet[1], packet[2], packet[3], packet[4]]),
+            flags: packet[5],
+            render_delay_ms: u16::from_le_bytes([packet[6], packet[7]]),
+        })
+    }
+
+    pub fn requests_keyframe(self) -> bool {
+        (self.flags & VIDEO_ACK_FLAG_REQUEST_KEYFRAME) != 0
     }
 }

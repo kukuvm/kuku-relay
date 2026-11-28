@@ -386,7 +386,7 @@ impl VmManager {
         let mut instances = self
             .instances
             .write()
-            .expect("VmManager instances RwLock poisoned");
+            .map_err(|_| KukuError::Backend("VmManager instances RwLock poisoned".to_owned()))?;
 
         if instances.contains_key(&id) {
             return Err(KukuError::VmAlreadyExists(id.to_string()));
@@ -409,7 +409,7 @@ impl VmManager {
             let mut primary = self
                 .primary_id
                 .write()
-                .expect("VmManager primary_id RwLock poisoned");
+                .map_err(|_| KukuError::Backend("VmManager primary_id RwLock poisoned".to_owned()))?;
             if primary.is_none() {
                 *primary = Some(id.clone());
             }
@@ -425,7 +425,7 @@ impl VmManager {
             let mut instances = self
                 .instances
                 .write()
-                .expect("VmManager instances RwLock poisoned");
+                .map_err(|_| KukuError::Backend("VmManager instances RwLock poisoned".to_owned()))?;
 
             // Check current running instance count and allocated RAM for admission control.
             // Externally attached `kuku-remote` physical devices do not consume Apple Silicon HV spaces or host RAM.
@@ -481,14 +481,14 @@ impl VmManager {
                     let mut handles = self
                         .handles
                         .write()
-                        .expect("VmManager handles RwLock poisoned");
+                        .map_err(|_| KukuError::Backend("VmManager handles RwLock poisoned".to_owned()))?;
                     handles.insert(id.clone(), Arc::new(Mutex::new(handle)));
                 }
                 {
                     let mut instances = self
                         .instances
                         .write()
-                        .expect("VmManager instances RwLock poisoned");
+                        .map_err(|_| KukuError::Backend("VmManager instances RwLock poisoned".to_owned()))?;
                     if let Some(vm) = instances.get_mut(id) {
                         vm.status = VmStatus::Running;
                         vm.started_at_ms = Some(now_unix_ms());
@@ -503,7 +503,7 @@ impl VmManager {
                 let mut instances = self
                     .instances
                     .write()
-                    .expect("VmManager instances RwLock poisoned");
+                    .map_err(|_| KukuError::Backend("VmManager instances RwLock poisoned".to_owned()))?;
                 if let Some(vm) = instances.get_mut(id) {
                     vm.status = VmStatus::Failed {
                         reason: err.to_string(),
@@ -521,7 +521,7 @@ impl VmManager {
             let mut instances = self
                 .instances
                 .write()
-                .expect("VmManager instances RwLock poisoned");
+                .map_err(|_| KukuError::Backend("VmManager instances RwLock poisoned".to_owned()))?;
             let vm = instances
                 .get_mut(id)
                 .ok_or_else(|| KukuError::VmNotFound(id.to_string()))?;
@@ -540,12 +540,14 @@ impl VmManager {
             let mut handles = self
                 .handles
                 .write()
-                .expect("VmManager handles RwLock poisoned");
+                .map_err(|_| KukuError::Backend("VmManager handles RwLock poisoned".to_owned()))?;
             handles.remove(id)
         };
 
         let shutdown_res = if let Some(arc) = handle_arc {
-            let mut guard = arc.lock().expect("VmHandle Mutex poisoned");
+            let mut guard = arc
+                .lock()
+                .map_err(|_| KukuError::Backend("VmHandle Mutex poisoned".to_owned()))?;
             guard.shutdown()
         } else {
             Ok(())
@@ -555,7 +557,7 @@ impl VmManager {
             let mut instances = self
                 .instances
                 .write()
-                .expect("VmManager instances RwLock poisoned");
+                .map_err(|_| KukuError::Backend("VmManager instances RwLock poisoned".to_owned()))?;
             if let Some(vm) = instances.get_mut(id) {
                 vm.status = VmStatus::Stopped;
                 vm.started_at_ms = None;
@@ -570,7 +572,7 @@ impl VmManager {
         let handles = self
             .handles
             .read()
-            .expect("VmManager handles RwLock poisoned");
+            .map_err(|_| KukuError::Backend("VmManager handles RwLock poisoned".to_owned()))?;
         handles
             .get(id)
             .cloned()
@@ -586,7 +588,9 @@ impl VmManager {
     /// Does not block QMP writes on any other running VM instance.
     pub fn send_touch(&self, id: &VmId, x: u32, y: u32, pressure: u16) -> Result<()> {
         let handle_arc = self.get_handle(id)?;
-        let mut handle = handle_arc.lock().expect("VmHandle Mutex poisoned");
+        let mut handle = handle_arc
+            .lock()
+            .map_err(|_| KukuError::Backend("VmHandle Mutex poisoned".to_owned()))?;
         handle.send_touch(x, y, pressure)
     }
 
@@ -594,7 +598,9 @@ impl VmManager {
     /// to the target VM's dedicated `VmHandle`.
     pub fn send_multitouch_batch(&self, id: &VmId, events: &[TouchSlotCommand]) -> Result<()> {
         let handle_arc = self.get_handle(id)?;
-        let mut handle = handle_arc.lock().expect("VmHandle Mutex poisoned");
+        let mut handle = handle_arc
+            .lock()
+            .map_err(|_| KukuError::Backend("VmHandle Mutex poisoned".to_owned()))?;
         handle.send_multitouch_batch(events)
     }
 
@@ -605,7 +611,7 @@ impl VmManager {
             let instances = self
                 .instances
                 .read()
-                .expect("VmManager instances RwLock poisoned");
+                .map_err(|_| KukuError::Backend("VmManager instances RwLock poisoned".to_owned()))?;
             let vm = instances
                 .get(id)
                 .ok_or_else(|| KukuError::VmNotFound(id.to_string()))?;
@@ -621,7 +627,7 @@ impl VmManager {
             let instances = self
                 .instances
                 .read()
-                .expect("VmManager instances RwLock poisoned");
+                .map_err(|_| KukuError::Backend("VmManager instances RwLock poisoned".to_owned()))?;
             if !instances.contains_key(target_id) {
                 return Err(KukuError::VmNotFound(target_id.to_string()));
             }
@@ -629,7 +635,7 @@ impl VmManager {
         let mut primary = self
             .primary_id
             .write()
-            .expect("VmManager primary_id RwLock poisoned");
+            .map_err(|_| KukuError::Backend("VmManager primary_id RwLock poisoned".to_owned()))?;
         *primary = id;
         Ok(())
     }
@@ -638,7 +644,7 @@ impl VmManager {
     pub fn primary_id(&self) -> Option<VmId> {
         self.primary_id
             .read()
-            .expect("VmManager primary_id RwLock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
@@ -657,14 +663,14 @@ impl VmManager {
         *self
             .sync_groups
             .write()
-            .expect("VmManager sync_groups RwLock poisoned") = groups;
+            .unwrap_or_else(|e| e.into_inner()) = groups;
     }
 
     /// Returns a snapshot of configured synchronizer groups.
     pub fn sync_groups(&self) -> Vec<SyncGroup> {
         self.sync_groups
             .read()
-            .expect("VmManager sync_groups RwLock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
@@ -673,7 +679,7 @@ impl VmManager {
         let groups = self
             .sync_groups
             .read()
-            .expect("VmManager sync_groups RwLock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         let in_enabled_group = groups.iter().any(|g| {
             g.enabled && (g.primary_id.as_ref() == Some(id) || g.member_ids.contains(id))
         });
@@ -685,7 +691,7 @@ impl VmManager {
         let groups = self
             .sync_groups
             .read()
-            .expect("VmManager sync_groups RwLock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         groups.iter().any(|g| {
             g.enabled && (g.primary_id.as_ref() == Some(id) || g.member_ids.contains(id))
         })
@@ -701,7 +707,7 @@ impl VmManager {
         let groups = self
             .sync_groups
             .read()
-            .expect("VmManager sync_groups RwLock poisoned")
+            .map_err(|_| KukuError::Backend("VmManager sync_groups RwLock poisoned".to_owned()))?
             .clone();
         let matching_groups: Vec<&SyncGroup> = groups
             .iter()
@@ -711,7 +717,7 @@ impl VmManager {
         let instances = self
             .instances
             .read()
-            .expect("VmManager instances RwLock poisoned");
+            .map_err(|_| KukuError::Backend("VmManager instances RwLock poisoned".to_owned()))?;
         let source_vm = instances
             .get(source_id)
             .ok_or_else(|| KukuError::VmNotFound(source_id.to_string()))?;
@@ -764,13 +770,25 @@ impl VmManager {
 
         // Dispatch scaled coordinates to each running instance's independent VmHandle lock.
         let mut dispatched = 0usize;
+        let mut first_err: Option<KukuError> = None;
         for (target_id, target_res) in targets {
             let (scaled_x, scaled_y) = scale_touch_coordinate(x, y, source_res, target_res);
             if let Ok(handle_arc) = self.get_handle(&target_id) {
-                let mut handle = handle_arc.lock().expect("VmHandle Mutex poisoned");
-                handle.send_touch(scaled_x, scaled_y, pressure)?;
-                dispatched += 1;
+                if let Ok(mut handle) = handle_arc.lock() {
+                    if let Err(err) = handle.send_touch(scaled_x, scaled_y, pressure) {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    } else {
+                        dispatched += 1;
+                    }
+                }
             }
+        }
+        if dispatched == 0
+            && let Some(err) = first_err
+        {
+            return Err(err);
         }
 
         Ok(dispatched)
@@ -789,6 +807,7 @@ impl VmManager {
         let (source_res, targets) = self.collect_broadcast_targets(source_id)?;
 
         let mut dispatched = 0usize;
+        let mut first_err: Option<KukuError> = None;
         for (target_id, target_res) in targets {
             let scaled_events: Vec<TouchSlotCommand> = events
                 .iter()
@@ -804,10 +823,21 @@ impl VmManager {
                 })
                 .collect();
             if let Ok(handle_arc) = self.get_handle(&target_id) {
-                let mut handle = handle_arc.lock().expect("VmHandle Mutex poisoned");
-                handle.send_multitouch_batch(&scaled_events)?;
-                dispatched += 1;
+                if let Ok(mut handle) = handle_arc.lock() {
+                    if let Err(err) = handle.send_multitouch_batch(&scaled_events) {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    } else {
+                        dispatched += 1;
+                    }
+                }
             }
+        }
+        if dispatched == 0
+            && let Some(err) = first_err
+        {
+            return Err(err);
         }
         Ok(dispatched)
     }
@@ -816,12 +846,24 @@ impl VmManager {
     pub fn broadcast_key_from(&self, source_id: &VmId, key: &str, event_type: u8) -> Result<usize> {
         let (_, targets) = self.collect_broadcast_targets(source_id)?;
         let mut dispatched = 0usize;
+        let mut first_err: Option<KukuError> = None;
         for (id, _) in targets {
             if let Ok(handle_arc) = self.get_handle(&id) {
-                let mut handle = handle_arc.lock().expect("VmHandle Mutex poisoned");
-                handle.send_key(key, event_type)?;
-                dispatched += 1;
+                if let Ok(mut handle) = handle_arc.lock() {
+                    if let Err(err) = handle.send_key(key, event_type) {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    } else {
+                        dispatched += 1;
+                    }
+                }
             }
+        }
+        if dispatched == 0
+            && let Some(err) = first_err
+        {
+            return Err(err);
         }
         Ok(dispatched)
     }
@@ -832,7 +874,7 @@ impl VmManager {
             let instances = self
                 .instances
                 .read()
-                .expect("VmManager instances RwLock poisoned");
+                .map_err(|_| KukuError::Backend("VmManager instances RwLock poisoned".to_owned()))?;
             instances
                 .values()
                 .filter(|vm| vm.status == VmStatus::Running)
@@ -842,7 +884,9 @@ impl VmManager {
         let mut dispatched = 0usize;
         for id in running_ids {
             if let Ok(handle_arc) = self.get_handle(&id) {
-                let mut handle = handle_arc.lock().expect("VmHandle Mutex poisoned");
+                let mut handle = handle_arc
+                    .lock()
+                    .map_err(|_| KukuError::Backend("VmHandle Mutex poisoned".to_owned()))?;
                 handle.send_key(key, event_type)?;
                 dispatched += 1;
             }
@@ -856,7 +900,7 @@ impl VmManager {
             let instances = self
                 .instances
                 .read()
-                .expect("VmManager instances RwLock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             instances
                 .values()
                 .filter(|vm| matches!(vm.status, VmStatus::Running | VmStatus::Starting))
@@ -873,7 +917,7 @@ impl VmManager {
         let instances = self
             .instances
             .read()
-            .expect("VmManager instances RwLock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         let mut active_vms = 0usize;
         let mut allocated_memory_mb = 0u32;
         for vm in instances.values() {
@@ -900,7 +944,7 @@ impl VmManager {
             let mut instances = self
                 .instances
                 .write()
-                .expect("VmManager instances RwLock poisoned");
+                .map_err(|_| KukuError::Backend("VmManager instances RwLock poisoned".to_owned()))?;
             if instances.contains_key(&id) {
                 return Err(KukuError::VmAlreadyExists(id.to_string()));
             }
@@ -918,7 +962,7 @@ impl VmManager {
             let mut handles = self
                 .handles
                 .write()
-                .expect("VmManager handles RwLock poisoned");
+                .map_err(|_| KukuError::Backend("VmManager handles RwLock poisoned".to_owned()))?;
             handles.insert(id.clone(), Arc::new(Mutex::new(handle)));
         }
         let _ = self.apply_frame_cap(&id);
@@ -948,7 +992,9 @@ impl VmManager {
     /// Sends a QMP `balloon` target memory command (in MiB) to a running VM (L1/L5 memory reclamation).
     pub fn set_balloon_mb(&self, id: &VmId, target_mb: u32) -> Result<()> {
         let handle_arc = self.get_handle(id)?;
-        let mut handle = handle_arc.lock().expect("VmHandle Mutex poisoned");
+        let mut handle = handle_arc
+            .lock()
+            .map_err(|_| KukuError::Backend("VmHandle Mutex poisoned".to_owned()))?;
         let target_bytes = (target_mb as u64) * 1024 * 1024;
         handle.set_balloon(target_bytes)
     }
@@ -956,63 +1002,71 @@ impl VmManager {
     /// Toggles a running VM's virtual network link state via QMP `set_link` (L5 airplane mode / disconnect).
     pub fn set_network_link(&self, id: &VmId, up: bool) -> Result<()> {
         let handle_arc = self.get_handle(id)?;
-        let mut handle = handle_arc.lock().expect("VmHandle Mutex poisoned");
+        let mut handle = handle_arc
+            .lock()
+            .map_err(|_| KukuError::Backend("VmHandle Mutex poisoned".to_owned()))?;
         handle.set_network_link(up)
     }
 
     /// Exports a framebuffer screenshot from a running VM via QMP `screendump`.
     pub fn screendump(&self, id: &VmId, path: &Path) -> Result<()> {
         let handle_arc = self.get_handle(id)?;
-        let mut handle = handle_arc.lock().expect("VmHandle Mutex poisoned");
+        let mut handle = handle_arc
+            .lock()
+            .map_err(|_| KukuError::Backend("VmHandle Mutex poisoned".to_owned()))?;
         handle.screendump(path)
     }
 
     /// Sends a navigation / keyboard key event (`"GoBack"`, `"GoHome"`, `"AppSwitch"`, etc.) to a running VM.
     pub fn send_key(&self, id: &VmId, key: &str, event_type: u8) -> Result<()> {
         let handle_arc = self.get_handle(id)?;
-        let mut handle = handle_arc.lock().expect("VmHandle Mutex poisoned");
+        let mut handle = handle_arc
+            .lock()
+            .map_err(|_| KukuError::Backend("VmHandle Mutex poisoned".to_owned()))?;
         handle.send_key(key, event_type)
     }
 
     /// Rotates a running VM display orientation (`degrees`: `0.0`, `90.0`, `180.0`, `270.0`).
     pub fn set_rotation(&self, id: &VmId, degrees: f32) -> Result<()> {
         let handle_arc = self.get_handle(id)?;
-        let mut handle = handle_arc.lock().expect("VmHandle Mutex poisoned");
+        let mut handle = handle_arc
+            .lock()
+            .map_err(|_| KukuError::Backend("VmHandle Mutex poisoned".to_owned()))?;
         handle.set_rotation(degrees)
     }
 
     /// Returns the latest cached live RGBA8888 framebuffer `(width, height, seq, rgba_bytes)` if available.
     pub fn latest_frame(&self, id: &VmId) -> Option<(u32, u32, u32, Vec<u8>)> {
         let handle_arc = self.get_handle(id).ok()?;
-        let handle = handle_arc.lock().expect("VmHandle Mutex poisoned");
+        let handle = handle_arc.lock().ok()?;
         handle.latest_frame()
     }
 
     /// Zero-copy shared handle to the latest cached live RGBA8888 framebuffer.
     pub fn latest_frame_shared(&self, id: &VmId) -> Option<(u32, u32, u32, Arc<Vec<u8>>)> {
         let handle_arc = self.get_handle(id).ok()?;
-        let handle = handle_arc.lock().expect("VmHandle Mutex poisoned");
+        let handle = handle_arc.lock().ok()?;
         handle.latest_frame_shared()
     }
 
     /// Single-copy live packet `[width_le, height_le, seq_le, rgba...]` when supported by backend.
     pub fn latest_frame_packet(&self, id: &VmId) -> Option<Vec<u8>> {
         let handle_arc = self.get_handle(id).ok()?;
-        let handle = handle_arc.lock().expect("VmHandle Mutex poisoned");
+        let handle = handle_arc.lock().ok()?;
         handle.latest_frame_packet()
     }
 
     /// Zero-copy host GPU surface handle `(surface_id, disp_w, disp_h, seq, rotation_degrees)` when active.
     pub fn latest_iosurface_frame(&self, id: &VmId) -> Option<(u32, u32, u32, u32, u16)> {
         let handle_arc = self.get_handle(id).ok()?;
-        let handle = handle_arc.lock().expect("VmHandle Mutex poisoned");
+        let handle = handle_arc.lock().ok()?;
         handle.latest_iosurface_frame()
     }
 
     /// Latest frame dimensions and sequence `(width, height, seq)` without copying pixel bytes.
     pub fn latest_frame_meta(&self, id: &VmId) -> Option<(u32, u32, u32)> {
         let handle_arc = self.get_handle(id).ok()?;
-        let handle = handle_arc.lock().expect("VmHandle Mutex poisoned");
+        let handle = handle_arc.lock().ok()?;
         handle.latest_frame_meta()
     }
 
@@ -1022,21 +1076,21 @@ impl VmManager {
     /// for an RGBA clone (`docs/02` §7.3).
     pub fn latest_frame_seq(&self, id: &VmId) -> Option<u32> {
         let handle_arc = self.get_handle(id).ok()?;
-        let handle = handle_arc.lock().expect("VmHandle Mutex poisoned");
+        let handle = handle_arc.lock().ok()?;
         handle.latest_frame_seq()
     }
 
     /// Returns the OS child PID of a running VM if backed by a live QEMU process.
     pub fn get_pid(&self, id: &VmId) -> Option<u32> {
         let handle_arc = self.get_handle(id).ok()?;
-        let handle = handle_arc.lock().expect("VmHandle Mutex poisoned");
+        let handle = handle_arc.lock().ok()?;
         handle.pid
     }
 
     /// Returns the `adb` serial of a running VM for APK installation (if available).
     pub fn get_adb_serial(&self, id: &VmId) -> Option<String> {
         let handle_arc = self.get_handle(id).ok()?;
-        let handle = handle_arc.lock().expect("VmHandle Mutex poisoned");
+        let handle = handle_arc.lock().ok()?;
         handle.adb_serial()
     }
 
@@ -1080,7 +1134,7 @@ impl VmManager {
         let mut instances = self
             .instances
             .write()
-            .expect("VmManager instances RwLock poisoned");
+            .map_err(|_| KukuError::Backend("VmManager instances RwLock poisoned".to_owned()))?;
         let vm = instances
             .get_mut(&config.id)
             .ok_or_else(|| KukuError::VmNotFound(config.id.to_string()))?;
@@ -1102,7 +1156,7 @@ impl VmManager {
         let instances = self
             .instances
             .read()
-            .expect("VmManager instances RwLock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         instances.get(id).map(|vm| vm.config.clone())
     }
 
@@ -1135,7 +1189,7 @@ impl VmManager {
         let instances = self
             .instances
             .read()
-            .expect("VmManager instances RwLock poisoned");
+            .map_err(|_| KukuError::Backend("VmManager instances RwLock poisoned".to_owned()))?;
         let vm = instances
             .get(source_id)
             .ok_or_else(|| KukuError::VmNotFound(source_id.to_string()))?;
@@ -1187,9 +1241,8 @@ impl VmManager {
     pub fn remove(&self, id: &VmId) -> Result<()> {
         let mut instances = self
             .instances
-
             .write()
-            .expect("VmManager instances RwLock poisoned");
+            .map_err(|_| KukuError::Backend("VmManager instances RwLock poisoned".to_owned()))?;
         let vm = instances
             .get(id)
             .ok_or_else(|| KukuError::VmNotFound(id.to_string()))?;
@@ -1206,7 +1259,7 @@ impl VmManager {
         let mut primary = self
             .primary_id
             .write()
-            .expect("VmManager primary_id RwLock poisoned");
+            .map_err(|_| KukuError::Backend("VmManager primary_id RwLock poisoned".to_owned()))?;
         if primary.as_ref() == Some(id) {
             *primary = None;
         }
@@ -1224,13 +1277,13 @@ impl VmManager {
             let instances = self
                 .instances
                 .read()
-                .expect("VmManager instances RwLock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             instances.keys().cloned().collect()
         };
         let stored: Vec<VmId> = self
             .order
             .read()
-            .expect("VmManager order RwLock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone();
 
         let mut next: Vec<VmId> = Vec::with_capacity(known.len());
@@ -1254,7 +1307,7 @@ impl VmManager {
             let mut order = self
                 .order
                 .write()
-                .expect("VmManager order RwLock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             *order = ordered_ids.to_vec();
         }
         let reconciled = self.ordered_ids();
@@ -1262,7 +1315,7 @@ impl VmManager {
             let mut order = self
                 .order
                 .write()
-                .expect("VmManager order RwLock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             *order = reconciled.clone();
         }
         reconciled
@@ -1300,7 +1353,7 @@ impl VmManager {
             let instances = self
                 .instances
                 .read()
-                .expect("VmManager instances RwLock poisoned");
+                .map_err(|_| KukuError::Backend("VmManager instances RwLock poisoned".to_owned()))?;
             instances
                 .get(id)
                 .map(|vm| vm.config.clone())
@@ -1333,7 +1386,7 @@ impl VmManager {
         let instances = self
             .instances
             .read()
-            .expect("VmManager instances RwLock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         let mut summaries: Vec<VmSummary> = instances
             .values()
             .map(|vm| {
@@ -1356,7 +1409,7 @@ impl VmManager {
         let instances = self
             .instances
             .read()
-            .expect("VmManager instances RwLock poisoned");
+            .map_err(|_| KukuError::Backend("VmManager instances RwLock poisoned".to_owned()))?;
         instances
             .get(id)
             .map(|vm| vm.config.clone())
@@ -1371,7 +1424,7 @@ impl VmManager {
             let mut runtime = self
                 .instance_runtime
                 .write()
-                .expect("VmManager instance_runtime RwLock poisoned");
+                .map_err(|_| KukuError::Backend("VmManager instance_runtime RwLock poisoned".to_owned()))?;
             runtime.entry(id.clone()).or_default().focus = focus;
         }
         self.apply_frame_cap(id)
@@ -1390,7 +1443,7 @@ impl VmManager {
             let mut runtime = self
                 .instance_runtime
                 .write()
-                .expect("VmManager instance_runtime RwLock poisoned");
+                .map_err(|_| KukuError::Backend("VmManager instance_runtime RwLock poisoned".to_owned()))?;
             runtime.entry(id.clone()).or_default().cap_override = cap_override;
         }
         self.apply_frame_cap(id)
@@ -1437,7 +1490,7 @@ impl VmManager {
             let mut guard = self
                 .runtime_policy
                 .write()
-                .expect("VmManager runtime_policy RwLock poisoned");
+                .map_err(|_| KukuError::Backend("VmManager runtime_policy RwLock poisoned".to_owned()))?;
             *guard = policy;
         }
         for id in self.ordered_ids() {
@@ -1454,7 +1507,9 @@ impl VmManager {
             .ok()
             .and_then(|handles| handles.get(id).cloned());
         if let Some(arc) = handle {
-            let mut guard = arc.lock().expect("VmHandle Mutex poisoned");
+            let mut guard = arc
+                .lock()
+                .map_err(|_| KukuError::Backend("VmHandle Mutex poisoned".to_owned()))?;
             guard.set_frame_cap(cap);
         }
         Ok(())
@@ -1470,7 +1525,7 @@ impl VmManager {
             let instances = self
                 .instances
                 .read()
-                .expect("VmManager instances RwLock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             instances
                 .iter()
                 .filter(|(_, vm)| matches!(vm.status, VmStatus::Running))

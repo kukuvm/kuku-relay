@@ -101,16 +101,22 @@ pub fn create_native_remote_shortcut(req: &RemoteShortcutRequest) -> Result<Crea
         });
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
     {
         let out_dir = resolve_target_dir(&req.destination, ".local/share/applications")?;
         let desktop_file = create_linux_xdg_shortcut(&out_dir, &display_name, &slug, &scheme_url, png_bytes.as_deref())?;
-        Ok(CreatedShortcutArtifact {
+        return Ok(CreatedShortcutArtifact {
             platform: "linux".into(),
             path: desktop_file.to_string_lossy().into_owned(),
             launch_url: scheme_url,
             app_user_model_id: aumid,
-        })
+        });
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (&display_name, &slug, &scheme_url, &aumid, &png_bytes);
+        Err("desktop file shortcuts are unavailable on mobile OS; use iOS WebClip or Android launcher pinning".into())
     }
 }
 
@@ -119,8 +125,14 @@ pub fn build_ios_webclip_html(req: &RemoteShortcutRequest) -> String {
     let scheme_url = req.launch_uri.to_scheme_url();
     let title = html_escape(&req.app_name);
     let icon_link = match &req.icon_data_url {
-        Some(url) if url.starts_with("data:image/") => {
-            format!(r#"<link rel="apple-touch-icon" href="{url}" />"#)
+        Some(url)
+            if url.starts_with("data:image/")
+                && !url.contains('"')
+                && !url.contains('<')
+                && !url.contains('>') =>
+        {
+            let esc = html_escape(url);
+            format!(r#"<link rel="apple-touch-icon" href="{esc}" />"#)
         }
         _ => String::new(),
     };
@@ -187,13 +199,23 @@ pub fn create_macos_remote_wrapper(
   <string>launcher</string>
   <key>CFBundleIconFile</key>
   <string>icon.png</string>
-  <key>LSUIElement</key>
-  <true/>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>{}</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>kukuremote</string>
+      </array>
+    </dict>
+  </array>
 </dict>
 </plist>
 "#,
         html_escape(display_name),
         html_escape(display_name),
+        html_escape(bundle_id),
         html_escape(bundle_id)
     );
     fs::write(app_dir.join("Contents/Info.plist"), plist).map_err(|e| e.to_string())?;
@@ -292,6 +314,7 @@ pub fn create_windows_remote_shortcut(
     Ok(path)
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn resolve_target_dir(destination: &str, apps_subpath: &str) -> Result<PathBuf, String> {
     let home = home_dir()?;
     let dir = match destination.trim() {
@@ -303,6 +326,7 @@ fn resolve_target_dir(destination: &str, apps_subpath: &str) -> Result<PathBuf, 
     Ok(dir)
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn home_dir() -> Result<PathBuf, String> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))

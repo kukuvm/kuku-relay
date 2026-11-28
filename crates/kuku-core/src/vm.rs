@@ -123,9 +123,32 @@ pub struct VmConfig {
     pub root_enabled: bool,
 }
 
+/// Validates an identifier used as a filename stem or VM ID against path traversal and control bytes.
+pub fn validate_safe_identifier(raw: &str, kind: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(KukuError::InvalidConfig(format!(
+            "{kind} must be 1..=128 characters"
+        )));
+    }
+    if trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(KukuError::InvalidConfig(format!(
+            "{kind} contains unsafe path characters: {trimmed:?}"
+        )));
+    }
+    Ok(())
+}
+
 impl VmConfig {
     /// Validates all domain constraints on this VM configuration (`docs/01-CRATE-CONTRACTS.md` & `docs/07-ROOT-COMPATIBILITY-MATRIX.md`).
     pub fn validate(&self) -> Result<()> {
+        validate_safe_identifier(self.id.as_str(), "vm_id")?;
+
         if self.name.trim().is_empty() {
             return Err(KukuError::InvalidConfig(
                 "VM name must not be empty".to_owned(),

@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub const KUKU_APP_DISPLAY_VERSION: &str = "0.1.1.0001";
+
 fn default_true() -> bool {
     true
 }
@@ -36,18 +38,18 @@ impl Default for EntitlementPolicy {
 }
 
 impl EntitlementPolicy {
-    /// Early-access all-unlocked free policy (`docs/08` §8.1).
+    /// Default full-featured policy (`docs/08` §8.1).
     pub fn pioneer_free() -> Self {
         Self {
             plan_id: "pioneer_free".to_owned(),
-            badge_label: "Pioneer Free".to_owned(),
+            badge_label: format!("v{KUKU_APP_DISPLAY_VERSION}"),
             max_bound_nodes: 20,
             max_concurrent_streams: 8,
             max_lan_fps: 144,
             max_wan_height_px: 1440,
-            max_wan_fps: 120,
-            max_stream_bitrate_kbps: 35_000,
-            relay_rate_limit_kbps: 20_000,
+            max_wan_fps: 144,
+            max_stream_bitrate_kbps: 40_000,
+            relay_rate_limit_kbps: 40_000,
             max_desktop_shortcuts: None,
             max_apk_upload_mb: 4_096,
             allow_cross_device_sync: true,
@@ -55,11 +57,11 @@ impl EntitlementPolicy {
         }
     }
 
-    /// Reference narrowed free tier for future commercialization verification tests (`docs/08` §9 R3 DoD).
+    /// Reference narrowed tier for future commercialization verification tests (`docs/08` §9 R3 DoD).
     pub fn narrowed_standard_free() -> Self {
         Self {
             plan_id: "free".to_owned(),
-            badge_label: "Standard Free".to_owned(),
+            badge_label: "Standard".to_owned(),
             max_bound_nodes: 2,
             max_concurrent_streams: 1,
             max_lan_fps: 60,

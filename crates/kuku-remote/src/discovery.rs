@@ -84,10 +84,20 @@ pub async fn scan_lan_peers(discovery_port: u16, timeout_ms: u64) -> Vec<Discove
     let _ = sock
         .send_to(DISCOVERY_PROBE_MAGIC, ("255.255.255.255", port))
         .await;
+    for lan_addr in detect_local_lan_ips(port) {
+        if let Some((ip_part, _)) = lan_addr.rsplit_once(':') {
+            if let Ok(std::net::IpAddr::V4(v4)) = ip_part.parse::<std::net::IpAddr>() {
+                let o = v4.octets();
+                let bcast = format!("{}.{}.{}.255:{port}", o[0], o[1], o[2]);
+                let _ = sock.send_to(DISCOVERY_PROBE_MAGIC, &bcast).await;
+            }
+        }
+    }
 
     let mut by_host_id: HashMap<String, DiscoveredPeer> = HashMap::new();
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(80, 3_000));
+    let mut deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(80, 3_000));
     let mut buf = [0u8; 2048];
+    let mut tightened_after_hit = false;
 
     loop {
         let now = Instant::now();
@@ -113,9 +123,17 @@ pub async fn scan_lan_peers(discovery_port: u16, timeout_ms: u64) -> Vec<Discove
                             },
                         );
                     }
+                    // Once local/LAN peers respond, collect stragglers for at most 120ms instead of blocking full timeout.
+                    if !tightened_after_hit {
+                        tightened_after_hit = true;
+                        deadline = deadline.min(Instant::now() + Duration::from_millis(120));
+                    }
                 }
             }
-            _ => break,
+            // Windows WSAECONNRESET / ICMP Port Unreachable from probing loopback or closed hosts
+            // triggers transient recv_from errors; keep listening until deadline expires.
+            Ok(Err(_)) => continue,
+            Err(_) => break,
         }
     }
 
@@ -124,19 +142,113 @@ pub async fn scan_lan_peers(discovery_port: u16, timeout_ms: u64) -> Vec<Discove
     out
 }
 
-/// Detects the machine's primary non-loopback LAN IPv4 address formatted as `"{ip}:{krp_port}"`
-/// without transmitting any packet (`std::net::UdpSocket::connect` only selects route).
+fn is_usable_lan_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() || ip.is_multicast() {
+        return false;
+    }
+    // Exclude RFC 2544 benchmarking / Clash & Mihomo Fake-IP TUN pool (198.18.0.0/15).
+    if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+        return false;
+    }
+    true
+}
+
+#[cfg(unix)]
+fn collect_unix_lan_ipv4(krp_port: u16) -> Vec<String> {
+    use std::ffi::CStr;
+    let mut candidates: Vec<(u8, String)> = Vec::new();
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    unsafe {
+        if libc::getifaddrs(&mut ifap) != 0 || ifap.is_null() {
+            return Vec::new();
+        }
+        let mut cur = ifap;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            let flags = ifa.ifa_flags as i32;
+            let is_up = (flags & libc::IFF_UP) != 0;
+            let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
+            let is_p2p = (flags & libc::IFF_POINTOPOINT) != 0;
+            if is_up && !is_loopback && !is_p2p && !ifa.ifa_addr.is_null() {
+                let sa_family = (*ifa.ifa_addr).sa_family as i32;
+                if sa_family == libc::AF_INET {
+                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    if is_usable_lan_ipv4(ip) {
+                        let name = if ifa.ifa_name.is_null() {
+                            String::new()
+                        } else {
+                            CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned()
+                        };
+                        let is_physical_iface = name.starts_with("en")
+                            || name.starts_with("eth")
+                            || name.starts_with("wlan")
+                            || name.starts_with("wl");
+                        let prio = match (ip.is_private(), is_physical_iface, name.starts_with("bridge")) {
+                            (true, true, false) => 0,
+                            (true, false, false) => 1,
+                            (true, _, true) => 3,
+                            (false, true, false) => 2,
+                            (false, _, _) => 4,
+                        };
+                        candidates.push((prio, format!("{ip}:{krp_port}")));
+                    }
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+    }
+    candidates.sort_by_key(|(prio, _)| *prio);
+    let mut out = Vec::new();
+    for (_, addr) in candidates {
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+/// Detects the machine's active non-loopback, non-TUN LAN IPv4 addresses formatted as `"{ip}:{krp_port}"`,
+/// prioritizing physical Wi-Fi/Ethernet RFC 1918 interfaces (`en*`, `wlan*`, `eth*`).
 pub fn detect_local_lan_ips(krp_port: u16) -> Vec<String> {
+    #[cfg(unix)]
+    let mut addrs = collect_unix_lan_ipv4(krp_port);
+    #[cfg(not(unix))]
     let mut addrs = Vec::new();
-    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("8.8.8.8:80").is_ok() {
-            if let Ok(local) = sock.local_addr() {
-                let ip = local.ip();
-                if !ip.is_unspecified() && !ip.is_loopback() {
-                    addrs.push(format!("{ip}:{krp_port}"));
+
+    for probe in ["192.168.255.254:1", "10.255.255.254:1", "8.8.8.8:80"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(probe).is_ok() {
+                if let Ok(local) = sock.local_addr() {
+                    if let std::net::IpAddr::V4(v4) = local.ip() {
+                        if is_usable_lan_ipv4(v4) {
+                            let s = format!("{v4}:{krp_port}");
+                            if !addrs.contains(&s) {
+                                addrs.push(s);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
     addrs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn filters_fake_ip_and_link_local_addresses() {
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(198, 19, 12, 34)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(169, 254, 10, 5)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(is_usable_lan_ipv4(Ipv4Addr::new(192, 168, 1, 7)));
+        assert!(is_usable_lan_ipv4(Ipv4Addr::new(10, 0, 0, 12)));
+    }
 }

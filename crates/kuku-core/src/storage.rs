@@ -466,6 +466,7 @@ impl WorkspaceStore {
     }
 
     pub fn save_vm_config(data_dir: &Path, config: &VmConfig) -> Result<()> {
+        crate::vm::validate_safe_identifier(config.id.as_str(), "vm_id")?;
         let dir = Self::vms_dir(data_dir);
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{}.json", config.id.as_str()));
@@ -477,6 +478,7 @@ impl WorkspaceStore {
     }
 
     pub fn remove_vm_config(data_dir: &Path, id: &VmId) -> Result<()> {
+        crate::vm::validate_safe_identifier(id.as_str(), "vm_id")?;
         let path = Self::vms_dir(data_dir).join(format!("{}.json", id.as_str()));
         if path.exists() {
             std::fs::remove_file(path)?;
@@ -505,6 +507,7 @@ impl WorkspaceStore {
         id: &VmId,
         profile: &VmDeviceProfile,
     ) -> Result<()> {
+        crate::vm::validate_safe_identifier(id.as_str(), "vm_id")?;
         let dir = Self::vm_profiles_dir(data_dir);
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{}.json", id.as_str()));
@@ -560,6 +563,7 @@ impl WorkspaceStore {
     }
 
     pub fn save_trashed_vm(data_dir: &Path, record: &TrashedVmRecord) -> Result<()> {
+        crate::vm::validate_safe_identifier(record.config.id.as_str(), "vm_id")?;
         let dir = Self::trash_vms_dir(data_dir);
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{}.json", record.config.id.as_str()));
@@ -571,6 +575,7 @@ impl WorkspaceStore {
     }
 
     pub fn load_trashed_vm(data_dir: &Path, id: &VmId) -> Option<TrashedVmRecord> {
+        crate::vm::validate_safe_identifier(id.as_str(), "vm_id").ok()?;
         let path = Self::trash_vms_dir(data_dir).join(format!("{}.json", id.as_str()));
         std::fs::read_to_string(path)
             .ok()
@@ -598,6 +603,7 @@ impl WorkspaceStore {
     }
 
     pub fn remove_trashed_vm_record(data_dir: &Path, id: &VmId) -> Result<()> {
+        crate::vm::validate_safe_identifier(id.as_str(), "vm_id")?;
         let path = Self::trash_vms_dir(data_dir).join(format!("{}.json", id.as_str()));
         if path.exists() {
             std::fs::remove_file(path)?;

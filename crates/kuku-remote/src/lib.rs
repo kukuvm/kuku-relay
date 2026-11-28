@@ -9,25 +9,39 @@ pub mod bridge;
 pub mod client;
 pub mod cloud;
 pub mod discovery;
+pub mod e2ee;
+pub mod h264_vt;
 pub mod server;
 pub mod shortcut;
 pub mod ws;
 
 pub use bridge::{RemotePhoneVmControl, SingleRemotePhoneLauncher, build_phone_shadow_vm_config};
-pub use client::{DecodedRemoteFrame, KrpRemoteClient, LatestRemoteFrameStore};
+pub use client::{
+    DecodedRemoteFrame, EncodedH264Frame, KrpRemoteClient, LIVE_H264_PACKET_MAGIC,
+    LatestRemoteFrameStore,
+};
 pub use cloud::{
-    CloudClient, CloudMeshHandle, PersistedCloudSession, RelayRateLimiter, StandbySelfHostedConfig,
-    clear_cloud_session, clear_standby_self_hosted, connect_self_hosted_room,
-    http_base_to_ws_signal, load_cloud_session, load_self_hosted_relays,
-    load_standby_self_hosted, measure_relay_rtt_ms, now_epoch_ms, save_cloud_session,
-    save_self_hosted_relays, save_standby_self_hosted, select_nearest_official_relay_node,
-    smart_connect_mesh_node, spawn_cloud_mesh_agent, spawn_standby_self_hosted_relay,
+    CloudClient, CloudMeshHandle, PersistedCloudSession, PrivateNodeAnnounceMeta,
+    RelayRateLimiter, StandbySelfHostedConfig, cached_private_node_peers, clear_cloud_session,
+    clear_standby_self_hosted, connect_self_hosted_room, http_base_to_ws_signal,
+    list_private_node_peers, load_cloud_session, load_self_hosted_relays, load_standby_self_hosted,
+    measure_relay_rtt_ms, now_epoch_ms, probe_private_node_connection, reset_network_transports,
+    save_cloud_session, save_self_hosted_relays, save_standby_self_hosted, select_nearest_official_relay_node,
+    smart_connect_mesh_node, spawn_cloud_mesh_agent, spawn_private_node_standby_worker,
+    spawn_standby_self_hosted_relay, warmup_nearest_official_relay_nodes,
 };
 pub use discovery::{
     DiscoveredPeer, detect_local_lan_ips, scan_lan_peers, spawn_lan_discovery_responder,
 };
+pub use e2ee::{
+    E2EE_HANDSHAKE_LEN, E2EE_INNER_BINARY, E2EE_INNER_TEXT, E2eeClientHandshake,
+    KrpE2eeHalfCipher, accept_client_e2ee_init, compute_pin_channel_binding,
+    is_client_e2ee_init_frame, transcript_sas_code, verify_dynamic_token_channel_binding,
+    verify_exact_pin_channel_binding,
+};
 pub use server::{
-    RemoteHostBackend, compress_rgba_fast, connect_host_to_relay_ws, spawn_krp_host_server,
+    RemoteHostBackend, compress_rgba_fast, connect_host_to_relay_ws,
+    connect_host_to_relay_ws_with_paired_notify, spawn_krp_host_server,
 };
 pub use shortcut::{
     CreatedShortcutArtifact, RemoteShortcutRequest, build_ios_webclip_html,
@@ -97,6 +111,14 @@ mod tests {
 
         fn verify_pin(&self, pin: Option<&str>) -> bool {
             pin == Some("654321")
+        }
+
+        fn verify_pin_channel_bound(&self, transcript_id: &[u8; 32], proof: &str) -> Option<bool> {
+            Some(crate::e2ee::verify_exact_pin_channel_binding(
+                transcript_id,
+                proof,
+                "654321",
+            ))
         }
 
         fn staging_dir(&self) -> PathBuf {
@@ -292,8 +314,13 @@ mod tests {
         assert_eq!(navs.lock().unwrap().as_slice(), &[NavActionCode::Home]);
 
         // 4. Upload real `kuku-launcher.apk` twice: 1st upload streams chunks, 2nd hits instant SHA-256 dedup!
-        let apk_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../resources/bin/kuku-launcher.apk");
+        let mono_apk = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../kukuvm-app/resources/bin/kuku-launcher.apk");
+        let apk_path = if mono_apk.is_file() {
+            mono_apk
+        } else {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/bin/kuku-launcher.apk")
+        };
         let (pkg1, _, dedup1) = client
             .upload_and_install_package(&apk_path, "primary", true)
             .await
@@ -307,6 +334,36 @@ mod tests {
             .unwrap();
         assert_eq!(pkg2.as_deref(), Some("com.kukuvm.launcher"));
         assert!(dedup2, "second upload of identical SHA-256 must hit instant deduplication");
+
+        // 4b. Bidirectional file manager roundtrip: mkdir -> upload -> list -> download -> delete.
+        client.create_dir("primary", "/docs").await.unwrap();
+        let src_file = scratch.join("hello.txt");
+        std::fs::write(&src_file, b"kuku-bidirectional-transfer-2026").unwrap();
+        let (pushed_dest, _) = client
+            .upload_and_push_file_to(&src_file, "primary", Some("/docs"))
+            .await
+            .unwrap();
+        assert_eq!(pushed_dest, "/docs/hello.txt");
+
+        let listing = client.list_files("primary", Some("/docs")).await.unwrap();
+        assert_eq!(listing.current_path, "/docs");
+        assert_eq!(listing.parent_path.as_deref(), Some("/"));
+        assert!(listing.entries.iter().any(|e| e.name == "hello.txt" && !e.is_dir));
+
+        let dl_dir = scratch.join("downloaded");
+        let (saved_path, dl_bytes) = client
+            .download_remote_file_to_dir("primary", "/docs/hello.txt", &dl_dir)
+            .await
+            .unwrap();
+        assert_eq!(dl_bytes, b"kuku-bidirectional-transfer-2026".len() as u64);
+        assert_eq!(
+            std::fs::read(&saved_path).unwrap(),
+            b"kuku-bidirectional-transfer-2026"
+        );
+
+        client.delete_file("primary", "/docs/hello.txt").await.unwrap();
+        let after_del = client.list_files("primary", Some("/docs")).await.unwrap();
+        assert!(after_del.entries.is_empty());
 
         // 5. Verify cross-platform desktop shortcut wrappers (macOS `.app`, Windows `.url`+`.ico`, Linux `.desktop`, iOS WebClip).
         let uri = RemoteAppLaunchUri {
@@ -389,6 +446,184 @@ mod tests {
         );
         std::thread::sleep(Duration::from_millis(40));
         let _ = shutdown_tx.send(true);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[tokio::test]
+    async fn client_detects_server_shutdown_and_fails_fast_on_rpc() {
+        let scratch = std::env::temp_dir().join(format!("kuku-remote-drop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let backend = Arc::new(FakePhoneAgentBackend {
+            staging: scratch.clone(),
+            received_touches: Arc::new(Mutex::new(Vec::new())),
+            received_navs: Arc::new(Mutex::new(Vec::new())),
+            installed_packages: Arc::new(Mutex::new(Vec::new())),
+            clipboard: Arc::new(Mutex::new(String::new())),
+            frame_rgba: Arc::new(vec![0u8; 32]),
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let port = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&backend) as Arc<dyn RemoteHostBackend>,
+            shutdown_rx,
+        )
+        .unwrap();
+
+        let client = KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"),
+            "Test Client",
+            "macos",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(client.is_connected());
+
+        // Host terminates -> client must mark disconnected rapidly and fail RPCs immediately.
+        let _ = shutdown_tx.send(true);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while client.is_connected() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!client.is_connected());
+        let err = client.refresh_targets().await.unwrap_err();
+        assert!(err.contains("disconnected"), "unexpected err: {err}");
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[tokio::test]
+    async fn relay_session_is_end_to_end_encrypted_and_blocks_rogue_relay_plaintext_injection() {
+        use crate::ws::{accept_ws_upgrade, write_ws_frame};
+        use tokio::io::AsyncReadExt;
+
+        let scratch =
+            std::env::temp_dir().join(format!("kuku-remote-e2ee-relay-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let backend = Arc::new(FakePhoneAgentBackend {
+            staging: scratch.clone(),
+            received_touches: Arc::new(Mutex::new(Vec::new())),
+            received_navs: Arc::new(Mutex::new(Vec::new())),
+            installed_packages: Arc::new(Mutex::new(Vec::new())),
+            clipboard: Arc::new(Mutex::new("top-secret-clip".into())),
+            frame_rgba: Arc::new(vec![0xABu8; 64]),
+        });
+
+        // 1. Rogue relay attempting to send plaintext `Hello` to a relay-connected Host MUST be disconnected!
+        let rogue_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rogue_port = rogue_listener.local_addr().unwrap().port();
+        let rogue_srv = tokio::spawn(async move {
+            let (sock, _) = rogue_listener.accept().await.unwrap();
+            let (_path, mut ws) = accept_ws_upgrade(sock).await.unwrap();
+            let plain_hello = r#"{"method":"hello","params":{"client_id":"evil","client_name":"RogueRelay","client_platform":"linux","security_pin":"654321","account_token":null}}"#;
+            let _ = write_ws_frame(&mut ws, 0x1, plain_hello.as_bytes(), false).await;
+            let mut buf = [0u8; 256];
+            let mut acc = Vec::new();
+            while let Ok(n) = ws.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&buf[..n]);
+            }
+            acc
+        });
+
+        let _ = connect_host_to_relay_ws(
+            &format!("ws://127.0.0.1:{rogue_port}/v1/relay/rogue?role=host&token=testkey12"),
+            Arc::clone(&backend) as Arc<dyn RemoteHostBackend>,
+            None,
+        )
+        .await;
+        let rogue_rx = rogue_srv.await.unwrap();
+        let rogue_str = String::from_utf8_lossy(&rogue_rx);
+        assert!(
+            !rogue_str.contains("welcome") && !rogue_str.contains("Pixel 9 Pro"),
+            "host on relay MUST reject plaintext downgrade without sending Welcome!"
+        );
+
+        // 2. Wiretap relay bridging Host <-> Controller: verify E2EE session works AND relay sees ZERO plaintext!
+        let tap_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tap_port = tap_listener.local_addr().unwrap().port();
+        let snooped_bytes: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let snooped_c = Arc::clone(&snooped_bytes);
+        tokio::spawn(async move {
+            let (s1, _) = tap_listener.accept().await.unwrap();
+            let (_, ws1) = accept_ws_upgrade(s1).await.unwrap();
+            let (s2, _) = tap_listener.accept().await.unwrap();
+            let (_, ws2) = accept_ws_upgrade(s2).await.unwrap();
+            let (mut r1, mut w1) = tokio::io::split(ws1);
+            let (mut r2, mut w2) = tokio::io::split(ws2);
+            let sn1 = Arc::clone(&snooped_c);
+            let sn2 = Arc::clone(&snooped_c);
+            let p1 = tokio::spawn(async move {
+                let mut b = [0u8; 4096];
+                while let Ok(n) = r1.read(&mut b).await {
+                    if n == 0 {
+                        break;
+                    }
+                    sn1.lock().unwrap().extend_from_slice(&b[..n]);
+                    if tokio::io::AsyncWriteExt::write_all(&mut w2, &b[..n])
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let p2 = tokio::spawn(async move {
+                let mut b = [0u8; 4096];
+                while let Ok(n) = r2.read(&mut b).await {
+                    if n == 0 {
+                        break;
+                    }
+                    sn2.lock().unwrap().extend_from_slice(&b[..n]);
+                    if tokio::io::AsyncWriteExt::write_all(&mut w1, &b[..n])
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let _ = tokio::join!(p1, p2);
+        });
+
+        let b_host = Arc::clone(&backend) as Arc<dyn RemoteHostBackend>;
+        tokio::spawn(async move {
+            let _ = connect_host_to_relay_ws(
+                &format!("ws://127.0.0.1:{tap_port}/v1/relay/r1?role=host&token=testkey12"),
+                b_host,
+                None,
+            )
+            .await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let relay_client = KrpRemoteClient::connect_via_relay(
+            &format!("ws://127.0.0.1:{tap_port}/v1/relay/r1?role=controller&token=testkey12"),
+            "MobileCtrl",
+            "android",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .expect("E2EE relay handshake with channel-bound PIN must succeed");
+
+        let clip = relay_client.get_clipboard("primary").await.unwrap();
+        assert_eq!(clip, "top-secret-clip");
+        relay_client.disconnect();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let captured = snooped_bytes.lock().unwrap().clone();
+        let captured_lossy = String::from_utf8_lossy(&captured);
+        assert!(
+            !captured_lossy.contains("654321")
+                && !captured_lossy.contains("top-secret-clip")
+                && !captured_lossy.contains("Pixel 9 Pro"),
+            "wiretapping relay MUST NOT observe PIN, clipboard, or host metadata in plaintext!"
+        );
+
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }
