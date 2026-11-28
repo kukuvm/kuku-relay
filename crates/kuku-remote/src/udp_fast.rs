@@ -13,13 +13,14 @@
 //!   amplifying traffic (zero reflection/RCE surface).
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use rand::RngCore;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+use ring::digest::{SHA256, digest};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
@@ -28,6 +29,8 @@ pub const UDP_PKT_PROBE: u8 = 0x01;
 pub const UDP_PKT_PROBE_ACK: u8 = 0x02;
 pub const UDP_PKT_CTRL_INPUT: u8 = 0x03;
 pub const UDP_PKT_VIDEO_FRAG: u8 = 0x04;
+pub const UDP_PKT_RELAY_BIND: u8 = 0x05;
+pub const UDP_PKT_RELAY_BIND_ACK: u8 = 0x06;
 
 /// Conservative MTU-safe fragment payload size (`1120` bytes plaintext + `34` bytes header/tag = `1154` bytes UDP payload),
 /// avoiding IP fragmentation across PPPoE, 4G/5G GTP tunnels, and WireGuard/Tailscale links.
@@ -45,6 +48,135 @@ pub fn generate_udp_session_key() -> ([u8; 32], u64, String) {
     let sid = session_id_from_key(&key);
     let hex = kuku_proto::hex_encode(&key);
     (key, sid, hex)
+}
+
+/// Derives the deterministic 64-bit `KRP-UDP` routing tag for an authenticated `kuku-relay` session.
+pub fn derive_relay_udp_session_id(relay_session_id: &str) -> u64 {
+    let d = digest(
+        &SHA256,
+        format!("kuku-relay-udp-sid-v1:{}", relay_session_id.trim()).as_bytes(),
+    );
+    u64::from_le_bytes(d.as_ref()[0..8].try_into().unwrap())
+}
+
+/// Derives a 128-bit role-bound proof from the peer's secret WebSocket ticket/access token so
+/// only the genuine authenticated WebSocket endpoints can bind UDP addresses on `kuku-relay`.
+pub fn derive_relay_udp_bind_mac(is_host: bool, relay_session_id: &str, ws_token: &str) -> [u8; 16] {
+    let role = if is_host { "host" } else { "controller" };
+    let d = digest(
+        &SHA256,
+        format!(
+            "kuku-relay-udp-bind-v1:{role}:{}:{}",
+            relay_session_id.trim(),
+            ws_token.trim()
+        )
+        .as_bytes(),
+    );
+    d.as_ref()[0..16].try_into().unwrap()
+}
+
+/// Builds a 36-byte `UDP_PKT_RELAY_BIND` datagram (`[b'K', b'U', 0x05, dir, sid(8B), seq(8B), mac(16B)]`).
+pub fn build_relay_bind_datagram(
+    is_host: bool,
+    udp_sid: u64,
+    seq: u64,
+    bind_mac: &[u8; 16],
+) -> [u8; 36] {
+    let mut out = [0u8; 36];
+    out[0..2].copy_from_slice(&KRP_UDP_MAGIC);
+    out[2] = UDP_PKT_RELAY_BIND;
+    out[3] = if is_host {
+        DIR_HOST_TO_CLIENT
+    } else {
+        DIR_CLIENT_TO_HOST
+    };
+    out[4..12].copy_from_slice(&udp_sid.to_le_bytes());
+    out[12..20].copy_from_slice(&seq.to_le_bytes());
+    out[20..36].copy_from_slice(bind_mac);
+    out
+}
+
+/// Generates an end-to-end 256-bit `ChaCha20-Poly1305` key whose first 8 bytes match the relay's
+/// deterministic `udp_sid` while keeping 192 bits of CSPRNG key material completely unknown to the relay.
+pub fn generate_relay_udp_session_key(relay_session_id: &str) -> ([u8; 32], u64, String) {
+    let sid = derive_relay_udp_session_id(relay_session_id);
+    let mut key = [0u8; 32];
+    key[0..8].copy_from_slice(&sid.to_le_bytes());
+    rand::rng().fill_bytes(&mut key[8..32]);
+    let hex = kuku_proto::hex_encode(&key);
+    (key, sid, hex)
+}
+
+/// Parses `(relay_session_id, relay_port, decoded_ws_token)` from a relay WebSocket URL
+/// (`ws://host:17690/v1/relay/{sid}?role=host&token=...`).
+pub fn parse_relay_ws_info(relay_ws_url: &str) -> Option<(String, u16, String)> {
+    let trimmed = relay_ws_url.trim();
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("wss://") {
+        (443u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("ws://") {
+        (80u16, r)
+    } else {
+        (17690u16, trimmed)
+    };
+    let (host_port, path_query) = rest.split_once('/')?;
+    let port = if let Ok(sock) = host_port.parse::<SocketAddr>() {
+        sock.port()
+    } else if let Some((_, p_str)) = host_port.rsplit_once(':') {
+        p_str.parse::<u16>().ok().unwrap_or(default_port)
+    } else {
+        default_port
+    };
+    let (path_only, query) = match path_query.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (path_query, ""),
+    };
+    let sid = path_only
+        .strip_prefix("v1/relay/")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let mut token = String::new();
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.trim() == "token" {
+                token = kuku_proto::percent_decode(v.trim());
+                break;
+            }
+        }
+    }
+    Some((sid, port, token))
+}
+
+/// Resolves an IP or DNS WebSocket endpoint + explicit UDP port into a `SocketAddr`.
+pub fn resolve_udp_endpoint_addr(endpoint: &str, udp_port: u16) -> Option<SocketAddr> {
+    if udp_port == 0 {
+        return None;
+    }
+    let trimmed = endpoint
+        .trim()
+        .strip_prefix("ws://")
+        .or_else(|| endpoint.trim().strip_prefix("wss://"))
+        .unwrap_or(endpoint.trim());
+    let host_port = trimmed.split('/').next().unwrap_or(trimmed);
+    if let Ok(mut sock) = host_port.parse::<SocketAddr>() {
+        sock.set_port(udp_port);
+        return Some(sock);
+    }
+    let host_only = if host_port.starts_with('[') {
+        host_port
+            .split_once(']')
+            .map(|(h, _)| h.trim_start_matches('['))
+            .unwrap_or(host_port)
+    } else {
+        host_port
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(host_port)
+    };
+    if let Ok(ip) = host_only.parse::<std::net::IpAddr>() {
+        return Some(SocketAddr::new(ip, udp_port));
+    }
+    (host_only, udp_port).to_socket_addrs().ok()?.next()
 }
 
 pub fn parse_udp_session_key(hex: &str) -> Option<([u8; 32], u64)> {
@@ -323,10 +455,12 @@ struct HostUdpSessionSlot {
     inbound_tx: mpsc::UnboundedSender<Vec<u8>>,
 }
 
-/// Shared UDP listener multiplexor bound alongside `KrpHostServer` on the same port.
+/// Shared UDP listener multiplexor bound alongside `KrpHostServer` on LAN or outbound to `kuku-relay`.
 pub struct HostUdpMux {
     socket: Arc<UdpSocket>,
     pub local_port: u16,
+    pub relay_info: Option<(String, u16)>,
+    relay_bind_target: Option<(SocketAddr, [u8; 16])>,
     sessions: Mutex<HashMap<u64, Arc<HostUdpSessionSlot>>>,
 }
 
@@ -381,9 +515,43 @@ impl HostUdpMux {
         let mux = Arc::new(Self {
             socket: Arc::new(sock),
             local_port,
+            relay_info: None,
+            relay_bind_target: None,
             sessions: Mutex::new(HashMap::new()),
         });
-        let mux_rx = Arc::clone(&mux);
+        Self::spawn_rx_loop(&mux);
+        Some(mux)
+    }
+
+    /// Creates an outbound UDP fast-path socket towards a `kuku-relay` server (`17690/udp`),
+    /// allowing NAT-ed hosts and controllers to exchange ChaCha20-Poly1305 datagrams through the
+    /// relay with zero TCP head-of-line blocking!
+    pub fn connect_relay_outbound(relay_ws_url: &str) -> Option<Arc<Self>> {
+        let (relay_sid, relay_port, host_token) = parse_relay_ws_info(relay_ws_url)?;
+        let relay_addr = resolve_udp_endpoint_addr(relay_ws_url, relay_port)?;
+        let bind_any: SocketAddr = if relay_addr.is_ipv6() {
+            ([0u16; 8], 0).into()
+        } else {
+            ([0, 0, 0, 0], 0).into()
+        };
+        let std_sock = std::net::UdpSocket::bind(bind_any).ok()?;
+        let local_port = std_sock.local_addr().ok()?.port();
+        std_sock.set_nonblocking(true).ok()?;
+        let sock = UdpSocket::from_std(std_sock).ok()?;
+        let host_mac = derive_relay_udp_bind_mac(true, &relay_sid, &host_token);
+        let mux = Arc::new(Self {
+            socket: Arc::new(sock),
+            local_port,
+            relay_info: Some((relay_sid, relay_port)),
+            relay_bind_target: Some((relay_addr, host_mac)),
+            sessions: Mutex::new(HashMap::new()),
+        });
+        Self::spawn_rx_loop(&mux);
+        Some(mux)
+    }
+
+    fn spawn_rx_loop(mux: &Arc<Self>) {
+        let mux_rx = Arc::clone(mux);
         tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
             loop {
@@ -392,6 +560,9 @@ impl HostUdpMux {
                     continue;
                 };
                 let pkt = &buf[..n];
+                if pkt.len() >= 20 && pkt[0..2] == KRP_UDP_MAGIC && pkt[2] == UDP_PKT_RELAY_BIND_ACK {
+                    continue;
+                }
                 let Some(sid) = peek_datagram_session_id(pkt) else {
                     continue;
                 };
@@ -425,7 +596,6 @@ impl HostUdpMux {
                 }
             }
         });
-        Some(mux)
     }
 
     pub fn register_session(
@@ -442,6 +612,48 @@ impl HostUdpMux {
         });
         if let Ok(mut map) = self.sessions.lock() {
             map.insert(sid, Arc::clone(&slot));
+        }
+        if let Some((relay_addr, host_mac)) = self.relay_bind_target {
+            let sock = Arc::clone(&self.socket);
+            let weak_slot: Weak<HostUdpSessionSlot> = Arc::downgrade(&slot);
+            tokio::spawn(async move {
+                let mut seq = 1u64;
+                for fast_delay_ms in [0u64, 120, 360] {
+                    if fast_delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(fast_delay_ms)).await;
+                    }
+                    if weak_slot.upgrade().is_none() {
+                        return;
+                    }
+                    let pkt = build_relay_bind_datagram(true, sid, seq, &host_mac);
+                    seq = seq.wrapping_add(1);
+                    let _ = sock.send_to(&pkt, relay_addr).await;
+                }
+                loop {
+                    let Some(live) = weak_slot.upgrade() else {
+                        break;
+                    };
+                    let active = live
+                        .peer_addr
+                        .lock()
+                        .ok()
+                        .and_then(|g| *g)
+                        .is_some_and(|(_, seen)| seen.elapsed() < Duration::from_secs(5));
+                    drop(live);
+                    tokio::time::sleep(if active {
+                        Duration::from_secs(10)
+                    } else {
+                        Duration::from_millis(1800)
+                    })
+                    .await;
+                    if weak_slot.upgrade().is_none() {
+                        break;
+                    }
+                    let pkt = build_relay_bind_datagram(true, sid, seq, &host_mac);
+                    seq = seq.wrapping_add(1);
+                    let _ = sock.send_to(&pkt, relay_addr).await;
+                }
+            });
         }
         Ok((
             HostUdpSessionHandle {

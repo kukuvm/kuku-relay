@@ -638,22 +638,27 @@ impl KrpRemoteClient {
         let udp_active = Arc::new(AtomicBool::new(false));
         let viewer_sends_acks = Arc::new(AtomicBool::new(false));
         let mut udp_fast_tx: Option<(Arc<tokio::net::UdpSocket>, Arc<crate::udp_fast::KrpUdpCipher>)> = None;
-        if !via_relay {
-            if let (Some(uport), Some(ukey_hex)) = (welcome_udp_port.filter(|&p| p > 0), welcome_udp_key.as_deref()) {
-                if let Some((ukey, _)) = crate::udp_fast::parse_udp_session_key(ukey_hex) {
-                    if let Ok(ucipher) = crate::udp_fast::KrpUdpCipher::new(&ukey) {
-                        if let Some(peer_sock) = resolve_udp_peer_addr(endpoint, uport) {
-                            let bind_any: std::net::SocketAddr = if peer_sock.is_ipv6() {
-                                ([0u16; 8], 0).into()
-                            } else {
-                                ([0, 0, 0, 0], 0).into()
-                            };
-                            if let Ok(std_udp) = std::net::UdpSocket::bind(bind_any) {
-                                let _ = std_udp.set_nonblocking(true);
-                                if std_udp.connect(peer_sock).is_ok() {
-                                    if let Ok(tok_udp) = tokio::net::UdpSocket::from_std(std_udp) {
-                                        udp_fast_tx = Some((Arc::new(tok_udp), Arc::new(ucipher)));
-                                    }
+        let relay_ctrl_bind_mac: Option<[u8; 16]> = if via_relay {
+            crate::udp_fast::parse_relay_ws_info(endpoint).map(|(rsid, _, ctok)| {
+                crate::udp_fast::derive_relay_udp_bind_mac(false, &rsid, &ctok)
+            })
+        } else {
+            None
+        };
+        if let (Some(uport), Some(ukey_hex)) = (welcome_udp_port.filter(|&p| p > 0), welcome_udp_key.as_deref()) {
+            if let Some((ukey, _)) = crate::udp_fast::parse_udp_session_key(ukey_hex) {
+                if let Ok(ucipher) = crate::udp_fast::KrpUdpCipher::new(&ukey) {
+                    if let Some(peer_sock) = crate::udp_fast::resolve_udp_endpoint_addr(endpoint, uport) {
+                        let bind_any: std::net::SocketAddr = if peer_sock.is_ipv6() {
+                            ([0u16; 8], 0).into()
+                        } else {
+                            ([0, 0, 0, 0], 0).into()
+                        };
+                        if let Ok(std_udp) = std::net::UdpSocket::bind(bind_any) {
+                            let _ = std_udp.set_nonblocking(true);
+                            if std_udp.connect(peer_sock).is_ok() {
+                                if let Ok(tok_udp) = tokio::net::UdpSocket::from_std(std_udp) {
+                                    udp_fast_tx = Some((Arc::new(tok_udp), Arc::new(ucipher)));
                                 }
                             }
                         }
@@ -695,13 +700,47 @@ impl KrpRemoteClient {
             let cli_probe = Arc::clone(&client);
             let mut dead_rx_probe = dead_tx.subscribe();
             tokio::spawn(async move {
+                let mut bind_seq = 1u64;
+                for fast_ms in [0u64, 140, 420] {
+                    if fast_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(fast_ms)).await;
+                    }
+                    if !cli_probe.is_connected() {
+                        return;
+                    }
+                    if let Some(ref bmac) = relay_ctrl_bind_mac {
+                        let bpkt = crate::udp_fast::build_relay_bind_datagram(
+                            false,
+                            cipher_probe.session_id,
+                            bind_seq,
+                            bmac,
+                        );
+                        bind_seq = bind_seq.wrapping_add(1);
+                        let _ = sock_probe.send(&bpkt).await;
+                    }
+                    let now_ms = session_started_at.elapsed().as_millis() as u64;
+                    if let Ok(probe) = crate::udp_fast::seal_client_probe(&cipher_probe, now_ms) {
+                        let _ = sock_probe.send(&probe).await;
+                    }
+                }
                 let mut ticker = tokio::time::interval(Duration::from_millis(1600));
+                ticker.tick().await;
                 loop {
                     tokio::select! {
                         _ = dead_rx_probe.changed() => break,
                         _ = ticker.tick() => {
                             if !cli_probe.is_connected() {
                                 break;
+                            }
+                            if let Some(ref bmac) = relay_ctrl_bind_mac {
+                                let bpkt = crate::udp_fast::build_relay_bind_datagram(
+                                    false,
+                                    cipher_probe.session_id,
+                                    bind_seq,
+                                    bmac,
+                                );
+                                bind_seq = bind_seq.wrapping_add(1);
+                                let _ = sock_probe.send(&bpkt).await;
                             }
                             let now_ms = session_started_at.elapsed().as_millis() as u64;
                             if let Ok(probe) = crate::udp_fast::seal_client_probe(&cipher_probe, now_ms) {
@@ -722,6 +761,12 @@ impl KrpRemoteClient {
                         res = tokio::time::timeout(Duration::from_secs(2), udp_sock.recv(&mut buf)) => {
                             match res {
                                 Ok(Ok(n)) if n > 0 => {
+                                    if n >= 20
+                                        && buf[0..2] == crate::udp_fast::KRP_UDP_MAGIC
+                                        && buf[2] == crate::udp_fast::UDP_PKT_RELAY_BIND_ACK
+                                    {
+                                        continue;
+                                    }
                                     let Some((kind, plain)) = crate::udp_fast::open_host_datagram(&udp_cipher, &buf[..n]) else {
                                         continue;
                                     };
@@ -1670,24 +1715,9 @@ impl KrpRemoteClient {
     }
 }
 
+#[allow(dead_code)]
 fn resolve_udp_peer_addr(endpoint: &str, udp_port: u16) -> Option<std::net::SocketAddr> {
-    let trimmed = endpoint
-        .trim()
-        .strip_prefix("ws://")
-        .or_else(|| endpoint.trim().strip_prefix("wss://"))
-        .unwrap_or(endpoint.trim());
-    let host_port = trimmed.split('/').next().unwrap_or(trimmed);
-    if let Ok(mut sock) = host_port.parse::<std::net::SocketAddr>() {
-        sock.set_port(udp_port);
-        return Some(sock);
-    }
-    let host_only = host_port
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(host_port)
-        .trim_matches(['[', ']']);
-    let ip: std::net::IpAddr = host_only.parse().ok()?;
-    Some(std::net::SocketAddr::new(ip, udp_port))
+    crate::udp_fast::resolve_udp_endpoint_addr(endpoint, udp_port)
 }
 
 fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
