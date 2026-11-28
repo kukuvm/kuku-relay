@@ -6,6 +6,31 @@
 //! - **Other targets** (Android/Linux/iOS controllers): clean no-op stub (Android hosts use `MediaCodec`
 //!   Surface encoding via `RemoteHostBackend::latest_h264_frame`).
 
+/// Computes proportional even dimensions `(dst_w, dst_h)` when the short edge (`src_w.min(src_h)`)
+/// exceeds `max_short_edge_px` (`0` = keep native even dimensions).
+pub fn compute_scaled_even_dims(src_w: u32, src_h: u32, max_short_edge_px: u32) -> (u32, u32) {
+    let w = src_w.max(16);
+    let h = src_h.max(16);
+    let short_edge = w.min(h);
+    let (mut dw, mut dh) = if max_short_edge_px == 0 || short_edge <= max_short_edge_px {
+        (w, h)
+    } else {
+        let cap = max_short_edge_px.max(160);
+        if w <= h {
+            let nw = cap;
+            let nh = (((h as u64) * (nw as u64)) / (w as u64)).max(16) as u32;
+            (nw, nh)
+        } else {
+            let nh = cap;
+            let nw = (((w as u64) * (nh as u64)) / (h as u64)).max(16) as u32;
+            (nw, nh)
+        }
+    };
+    dw = (dw & !1).max(16);
+    dh = (dh & !1).max(16);
+    (dw, dh)
+}
+
 /// Fast integer BT.601 studio-swing RGBA8888 -> NV12 (`Y` plane + interleaved `UV` plane) converter
 /// used by the Windows Media Foundation H.264 encoder.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -188,6 +213,7 @@ mod macos_vt {
     type CMBlockBufferRef = *mut c_void;
 
     const K_CM_VIDEO_CODEC_TYPE_H264: u32 = 0x6176_6331; // 'avc1'
+    const K_CM_VIDEO_CODEC_TYPE_HEVC: u32 = 0x6876_6331; // 'hvc1'
     const K_CV_PIXEL_FORMAT_TYPE_32BGRA: u32 = 0x4247_5241; // 'BGRA'
     const K_CF_NUMBER_SINT32_TYPE: isize = 3;
     const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
@@ -297,6 +323,14 @@ mod macos_vt {
             parameter_set_count_out: *mut usize,
             nal_unit_header_length_out: *mut i32,
         ) -> OSStatus;
+        fn CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+            video_desc: CMFormatDescriptionRef,
+            parameter_set_index: usize,
+            parameter_set_pointer_out: *mut *const u8,
+            parameter_set_size_out: *mut usize,
+            parameter_set_count_out: *mut usize,
+            nal_unit_header_length_out: *mut i32,
+        ) -> OSStatus;
         fn CMBlockBufferGetDataPointer(
             the_buffer: CMBlockBufferRef,
             offset: usize,
@@ -361,6 +395,7 @@ mod macos_vt {
     }
 
     struct CallbackSlot {
+        is_hevc: bool,
         output: Mutex<Option<Result<(Vec<u8>, bool), String>>>,
     }
 
@@ -380,7 +415,7 @@ mod macos_vt {
         } else if sample_buffer.is_null() {
             Err("VideoToolbox returned null CMSampleBuffer".into())
         } else {
-            unsafe { extract_annex_b_from_sample_buffer(sample_buffer) }
+            unsafe { extract_annex_b_from_sample_buffer(sample_buffer, slot.is_hevc) }
         };
         if let Ok(mut guard) = slot.output.lock() {
             *guard = Some(res);
@@ -389,6 +424,7 @@ mod macos_vt {
 
     unsafe fn extract_annex_b_from_sample_buffer(
         sbuf: CMSampleBufferRef,
+        is_hevc: bool,
     ) -> Result<(Vec<u8>, bool), String> {
         let mut is_keyframe = true;
         let attachments = unsafe { CMSampleBufferGetSampleAttachmentsArray(sbuf, 0) };
@@ -414,14 +450,25 @@ mod macos_vt {
             let mut param_count: usize = 0;
             let mut nal_hdr_len: i32 = 4;
             let st = unsafe {
-                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                    fmt_desc,
-                    0,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    &mut param_count,
-                    &mut nal_hdr_len,
-                )
+                if is_hevc {
+                    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                        fmt_desc,
+                        0,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        &mut param_count,
+                        &mut nal_hdr_len,
+                    )
+                } else {
+                    CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                        fmt_desc,
+                        0,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        &mut param_count,
+                        &mut nal_hdr_len,
+                    )
+                }
             };
             if st == 0 && (1..=4).contains(&nal_hdr_len) {
                 nalu_len_bytes = nal_hdr_len as usize;
@@ -431,14 +478,25 @@ mod macos_vt {
                     let mut p_ptr: *const u8 = ptr::null();
                     let mut p_len: usize = 0;
                     let ps_st = unsafe {
-                        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                            fmt_desc,
-                            idx,
-                            &mut p_ptr,
-                            &mut p_len,
-                            ptr::null_mut(),
-                            ptr::null_mut(),
-                        )
+                        if is_hevc {
+                            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                                fmt_desc,
+                                idx,
+                                &mut p_ptr,
+                                &mut p_len,
+                                ptr::null_mut(),
+                                ptr::null_mut(),
+                            )
+                        } else {
+                            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                                fmt_desc,
+                                idx,
+                                &mut p_ptr,
+                                &mut p_len,
+                                ptr::null_mut(),
+                                ptr::null_mut(),
+                            )
+                        }
                     };
                     if ps_st == 0 && !p_ptr.is_null() && p_len > 0 {
                         annex_b.extend_from_slice(&[0, 0, 0, 1]);
@@ -508,6 +566,7 @@ mod macos_vt {
         session: VTCompressionSessionRef,
         pixel_buf: CVPixelBufferRef,
         slot: Box<CallbackSlot>,
+        is_hevc: bool,
         width: u32,
         height: u32,
         fps: u32,
@@ -555,31 +614,66 @@ mod macos_vt {
 
     impl VideoToolboxH264Encoder {
         pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, String> {
+            Self::new_with_codec(width, height, fps, bitrate_bps, false)
+        }
+
+        pub fn new_with_codec(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
+            prefer_hevc: bool,
+        ) -> Result<Self, String> {
             let even_w = (width & !1).max(16);
             let even_h = (height & !1).max(16);
-            let fps_clamped = fps.clamp(10, 144);
-            let bps_clamped = bitrate_bps.clamp(250_000, 40_000_000);
+            let fps_clamped = fps.clamp(8, 144);
+            let bps_clamped = bitrate_bps.clamp(100_000, 40_000_000);
 
             let mut slot = Box::new(CallbackSlot {
+                is_hevc: prefer_hevc,
                 output: Mutex::new(None),
             });
             let slot_ptr: *mut c_void = (&mut *slot as *mut CallbackSlot).cast();
 
             let mut session: VTCompressionSessionRef = ptr::null_mut();
-            let status = unsafe {
-                VTCompressionSessionCreate(
-                    ptr::null(),
-                    even_w as i32,
-                    even_h as i32,
-                    K_CM_VIDEO_CODEC_TYPE_H264,
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    Some(vt_output_callback),
-                    slot_ptr,
-                    &mut session,
-                )
+            let mut active_hevc = prefer_hevc;
+            let mut status = if prefer_hevc {
+                unsafe {
+                    VTCompressionSessionCreate(
+                        ptr::null(),
+                        even_w as i32,
+                        even_h as i32,
+                        K_CM_VIDEO_CODEC_TYPE_HEVC,
+                        ptr::null(),
+                        ptr::null(),
+                        ptr::null(),
+                        Some(vt_output_callback),
+                        slot_ptr,
+                        &mut session,
+                    )
+                }
+            } else {
+                -1
             };
+            if status != 0 || session.is_null() {
+                active_hevc = false;
+                slot.is_hevc = false;
+                session = ptr::null_mut();
+                status = unsafe {
+                    VTCompressionSessionCreate(
+                        ptr::null(),
+                        even_w as i32,
+                        even_h as i32,
+                        K_CM_VIDEO_CODEC_TYPE_H264,
+                        ptr::null(),
+                        ptr::null(),
+                        ptr::null(),
+                        Some(vt_output_callback),
+                        slot_ptr,
+                        &mut session,
+                    )
+                };
+            }
             if status != 0 || session.is_null() {
                 return Err(format!(
                     "VTCompressionSessionCreate({even_w}x{even_h}) failed: {status}"
@@ -609,6 +703,7 @@ mod macos_vt {
                 session,
                 pixel_buf,
                 slot,
+                is_hevc: active_hevc,
                 width: even_w,
                 height: even_h,
                 fps: fps_clamped,
@@ -617,6 +712,10 @@ mod macos_vt {
             };
             enc.configure_properties()?;
             Ok(enc)
+        }
+
+        pub fn is_hevc(&self) -> bool {
+            self.is_hevc
         }
 
         fn configure_properties(&mut self) -> Result<(), String> {
@@ -631,29 +730,33 @@ mod macos_vt {
                     kVTCompressionPropertyKey_AllowFrameReordering,
                     kCFBooleanFalse,
                 );
-                // Use CABAC High Profile (`8x8` transform) with zero B-frames (`AllowFrameReordering = false`)
-                // for ~40% sharper Android game/UI text at equal bitrate and 0ms decode reorder latency.
-                if VTSessionSetProperty(
-                    self.session as VTSessionRef,
-                    kVTCompressionPropertyKey_ProfileLevel,
-                    kVTProfileLevel_H264_High_AutoLevel,
-                ) != 0
-                    && VTSessionSetProperty(
+                if !self.is_hevc {
+                    // Use CABAC High Profile (`8x8` transform) with zero B-frames (`AllowFrameReordering = false`)
+                    // for ~40% sharper Android game/UI text at equal bitrate and 0ms decode reorder latency.
+                    if VTSessionSetProperty(
                         self.session as VTSessionRef,
                         kVTCompressionPropertyKey_ProfileLevel,
-                        kVTProfileLevel_H264_Main_AutoLevel,
+                        kVTProfileLevel_H264_High_AutoLevel,
                     ) != 0
-                {
-                    let _ = VTSessionSetProperty(
-                        self.session as VTSessionRef,
-                        kVTCompressionPropertyKey_ProfileLevel,
-                        kVTProfileLevel_H264_Baseline_AutoLevel,
-                    );
+                        && VTSessionSetProperty(
+                            self.session as VTSessionRef,
+                            kVTCompressionPropertyKey_ProfileLevel,
+                            kVTProfileLevel_H264_Main_AutoLevel,
+                        ) != 0
+                    {
+                        let _ = VTSessionSetProperty(
+                            self.session as VTSessionRef,
+                            kVTCompressionPropertyKey_ProfileLevel,
+                            kVTProfileLevel_H264_Baseline_AutoLevel,
+                        );
+                    }
                 }
                 self.set_cf_int32(kVTCompressionPropertyKey_ExpectedFrameRate, self.fps as i32);
+                // RustDesk-style long GOP (12s): eliminates 83% of periodic IDR spikes because
+                // lost/late packets trigger an instant on-demand PLI/FIR keyframe in < 1 RTT!
                 self.set_cf_int32(
                     kVTCompressionPropertyKey_MaxKeyFrameInterval,
-                    (self.fps.saturating_mul(2)).clamp(30, 240) as i32,
+                    (self.fps.saturating_mul(12)).clamp(90, 720) as i32,
                 );
                 self.set_cf_int32(
                     kVTCompressionPropertyKey_AverageBitRate,
@@ -669,9 +772,9 @@ mod macos_vt {
         }
 
         unsafe fn set_data_rate_limits(&self, bitrate_bps: u32) {
-            // Allow up to 2.8x burst (`7 / 20` bytes/sec) so full-screen Android swipes, game pans,
-            // and 2s IDR keyframes stay razor-sharp instead of spiking to QP=51 macroblock mosaic.
-            let bytes_per_sec = ((u64::from(bitrate_bps) * 7) / 20).max(256 * 1024) as i32;
+            // Tight ~1.36x 1-second burst cap (`17 / 100` bytes/sec, floor 18 KB/s = 144 Kbps)
+            // so ultra-low 180-400 Kbps modes truly stay small without spiking TCP/UDP buffers!
+            let bytes_per_sec = ((u64::from(bitrate_bps) * 17) / 100).max(18 * 1024) as i32;
             let period_secs: f64 = 1.0;
             let n_bytes = unsafe {
                 CFNumberCreate(
@@ -732,8 +835,8 @@ mod macos_vt {
         }
 
         pub fn set_bitrate(&mut self, bitrate_bps: u32) {
-            let clamped = bitrate_bps.clamp(250_000, 40_000_000);
-            if clamped.abs_diff(self.bitrate_bps) < 50_000 {
+            let clamped = bitrate_bps.clamp(100_000, 40_000_000);
+            if clamped.abs_diff(self.bitrate_bps) < 35_000 {
                 return;
             }
             self.bitrate_bps = clamped;
@@ -744,7 +847,7 @@ mod macos_vt {
         }
 
         pub fn set_fps(&mut self, fps: u32) {
-            let clamped = fps.clamp(10, 144);
+            let clamped = fps.clamp(8, 144);
             if clamped == self.fps {
                 return;
             }
@@ -753,7 +856,7 @@ mod macos_vt {
                 self.set_cf_int32(kVTCompressionPropertyKey_ExpectedFrameRate, clamped as i32);
                 self.set_cf_int32(
                     kVTCompressionPropertyKey_MaxKeyFrameInterval,
-                    (clamped.saturating_mul(2)).clamp(30, 240) as i32,
+                    (clamped.saturating_mul(12)).clamp(90, 720) as i32,
                 );
             }
         }
@@ -830,10 +933,19 @@ mod macos_vt {
         }
 
         /// True zero-copy GPU `IOSurface` (`BGRA8Unorm`) -> Apple Silicon `VideoToolbox` Media Engine
-        /// hardware H.264 encode (`0` CPU pixel reads, `0` RGBA->BGRA swizzles, `0` heap frame copies).
+        /// hardware H.264/HEVC encode (`0` CPU pixel reads, hardware-scaled to `max_short_edge_px`).
         pub fn encode_iosurface(
             &mut self,
             surface_id: u32,
+            force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            self.encode_iosurface_scaled(surface_id, 0, force_keyframe)
+        }
+
+        pub fn encode_iosurface_scaled(
+            &mut self,
+            surface_id: u32,
+            max_short_edge_px: u32,
             force_keyframe: bool,
         ) -> Result<(Vec<u8>, bool, u32, u32), String> {
             if surface_id == 0 {
@@ -850,8 +962,9 @@ mod macos_vt {
             if sw < 16 || sh < 16 || (sw & 1) != 0 || (sh & 1) != 0 {
                 return Err(format!("IOSurface {sw}x{sh} requires even >=16 dimensions"));
             }
-            if sw != self.width || sh != self.height {
-                *self = Self::new(sw, sh, self.fps, self.bitrate_bps)?;
+            let (dst_w, dst_h) = super::compute_scaled_even_dims(sw, sh, max_short_edge_px);
+            if dst_w != self.width || dst_h != self.height {
+                *self = Self::new_with_codec(dst_w, dst_h, self.fps, self.bitrate_bps, self.is_hevc)?;
             }
 
             let mut io_pb: CVPixelBufferRef = ptr::null_mut();
@@ -866,7 +979,7 @@ mod macos_vt {
             self.submit_image_buffer(io_pb as CVImageBufferRef, force_keyframe)
         }
 
-        /// Hardware-encodes an RGBA8888 frame into Annex-B H.264 bytes (`(annex_b, is_keyframe)`).
+        /// Hardware-encodes an RGBA8888 frame into Annex-B H.264/HEVC bytes (`(annex_b, is_keyframe)`).
         /// Automatically recreates the compression session if dimensions change.
         pub fn encode_rgba(
             &mut self,
@@ -878,7 +991,7 @@ mod macos_vt {
             let even_w = (src_w & !1).max(16);
             let even_h = (src_h & !1).max(16);
             if even_w != self.width || even_h != self.height {
-                *self = Self::new(even_w, even_h, self.fps, self.bitrate_bps)?;
+                *self = Self::new_with_codec(even_w, even_h, self.fps, self.bitrate_bps, self.is_hevc)?;
             }
 
             let src_stride = (src_w as usize).saturating_mul(4);
@@ -1003,10 +1116,20 @@ mod win_mf {
 
     impl VideoToolboxH264Encoder {
         pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, String> {
+            Self::new_with_codec(width, height, fps, bitrate_bps, false)
+        }
+
+        pub fn new_with_codec(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
+            _prefer_hevc: bool,
+        ) -> Result<Self, String> {
             let even_w = (width & !1).max(16);
             let even_h = (height & !1).max(16);
-            let fps_clamped = fps.clamp(10, 120);
-            let bps_clamped = bitrate_bps.clamp(250_000, 20_000_000);
+            let fps_clamped = fps.clamp(8, 120);
+            let bps_clamped = bitrate_bps.clamp(100_000, 20_000_000);
 
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -1025,7 +1148,7 @@ mod win_mf {
                 if let Some(ref api) = codec_api {
                     let v_true = make_variant_bool_true();
                     let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &v_true);
-                    let v_gop = make_variant_u32((fps_clamped * 2).clamp(30, 240));
+                    let v_gop = make_variant_u32((fps_clamped * 12).clamp(90, 720));
                     let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
                     let v_bps = make_variant_u32(bps_clamped);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_bps);
@@ -1152,9 +1275,13 @@ mod win_mf {
             self.bitrate_bps
         }
 
+        pub fn is_hevc(&self) -> bool {
+            false
+        }
+
         pub fn set_bitrate(&mut self, bitrate_bps: u32) {
-            let clamped = bitrate_bps.clamp(250_000, 20_000_000);
-            if clamped.abs_diff(self.bitrate_bps) < 60_000 {
+            let clamped = bitrate_bps.clamp(100_000, 20_000_000);
+            if clamped.abs_diff(self.bitrate_bps) < 40_000 {
                 return;
             }
             self.bitrate_bps = clamped;
@@ -1168,12 +1295,21 @@ mod win_mf {
         }
 
         pub fn set_fps(&mut self, fps: u32) {
-            self.fps = fps.clamp(10, 144);
+            self.fps = fps.clamp(8, 144);
         }
 
         pub fn encode_iosurface(
             &mut self,
             _surface_id: u32,
+            _force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            Err("IOSurface zero-copy encode is macOS-only".into())
+        }
+
+        pub fn encode_iosurface_scaled(
+            &mut self,
+            _surface_id: u32,
+            _max_short_edge_px: u32,
             _force_keyframe: bool,
         ) -> Result<(Vec<u8>, bool, u32, u32), String> {
             Err("IOSurface zero-copy encode is macOS-only".into())
@@ -1321,6 +1457,20 @@ mod stub_vt {
             Err("Hardware H.264 encoder is only available on macOS/Windows hosts".into())
         }
 
+        pub fn new_with_codec(
+            _width: u32,
+            _height: u32,
+            _fps: u32,
+            _bitrate_bps: u32,
+            _prefer_hevc: bool,
+        ) -> Result<Self, String> {
+            Err("Hardware H.264/HEVC encoder is only available on macOS/Windows hosts".into())
+        }
+
+        pub fn is_hevc(&self) -> bool {
+            false
+        }
+
         pub fn dimensions(&self) -> (u32, u32) {
             (0, 0)
         }
@@ -1336,6 +1486,15 @@ mod stub_vt {
         pub fn encode_iosurface(
             &mut self,
             _surface_id: u32,
+            _force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            Err("Hardware H.264 encoder is only available on macOS/Windows hosts".into())
+        }
+
+        pub fn encode_iosurface_scaled(
+            &mut self,
+            _surface_id: u32,
+            _max_short_edge_px: u32,
             _force_keyframe: bool,
         ) -> Result<(Vec<u8>, bool, u32, u32), String> {
             Err("Hardware H.264 encoder is only available on macOS/Windows hosts".into())

@@ -33,6 +33,7 @@ pub const VIDEO_ACK_FLAG_REQUEST_KEYFRAME: u8 = 0x01;
 
 pub const VIDEO_HEADER_LEN: usize = 24;
 pub const VIDEO_ACK_LEN: usize = 8;
+pub const VIDEO_ACK_EXT_LEN: usize = 12;
 pub const CURSOR_SHAPE_LEN: usize = 7;
 
 /// Standard remote desktop cursor shape identifier (`OP_CURSOR_SHAPE_SYNC = 0x08`).
@@ -491,14 +492,19 @@ impl VideoFrameHeader {
     }
 }
 
-/// Compact 8-byte upstream video acknowledgement (`OP_VIDEO_ACK = 0x11`) inspired by RustDesk
-/// `video_qos`: lets the host track exact in-flight frames, measure RTT delay baseline, adapt
-/// bitrate/resolution before TCP buffers bloat, and serve instant IDR keyframe requests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Compact 8-or-12-byte upstream video acknowledgement (`OP_VIDEO_ACK = 0x11`) inspired by RustDesk
+/// `video_qos`: lets the host track exact in-flight frames, measure RTT delay baseline, receive
+/// client-measured goodput (`rx_kbps`) & arrival jitter, adapt bitrate/resolution before buffers
+/// bloat, and serve instant IDR keyframe requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VideoFrameAck {
     pub acked_seq: u32,
     pub flags: u8,
     pub render_delay_ms: u16,
+    /// Optional client-measured receive throughput (`kbps / 8`, `0` = not reported).
+    pub rx_kbps_div8: u16,
+    /// Optional client-measured inter-frame arrival jitter in milliseconds (`0` = not reported).
+    pub jitter_ms: u16,
 }
 
 impl VideoFrameAck {
@@ -511,15 +517,52 @@ impl VideoFrameAck {
         out
     }
 
+    pub fn encode_ext(&self) -> [u8; VIDEO_ACK_EXT_LEN] {
+        let mut out = [0u8; VIDEO_ACK_EXT_LEN];
+        out[0] = OP_VIDEO_ACK;
+        out[1..5].copy_from_slice(&self.acked_seq.to_le_bytes());
+        out[5] = self.flags;
+        out[6..8].copy_from_slice(&self.render_delay_ms.to_le_bytes());
+        out[8..10].copy_from_slice(&self.rx_kbps_div8.to_le_bytes());
+        out[10..12].copy_from_slice(&self.jitter_ms.to_le_bytes());
+        out
+    }
+
+    pub fn encode_auto(&self) -> Vec<u8> {
+        if self.rx_kbps_div8 > 0 || self.jitter_ms > 0 {
+            self.encode_ext().to_vec()
+        } else {
+            self.encode().to_vec()
+        }
+    }
+
     pub fn decode(packet: &[u8]) -> Result<Self, KrpError> {
         if packet.len() < VIDEO_ACK_LEN || packet[0] != OP_VIDEO_ACK {
             return Err(KrpError::InvalidWirePacket("invalid video frame ack packet".into()));
         }
+        let (rx_kbps_div8, jitter_ms) = if packet.len() >= VIDEO_ACK_EXT_LEN {
+            (
+                u16::from_le_bytes([packet[8], packet[9]]),
+                u16::from_le_bytes([packet[10], packet[11]]),
+            )
+        } else {
+            (0, 0)
+        };
         Ok(Self {
             acked_seq: u32::from_le_bytes([packet[1], packet[2], packet[3], packet[4]]),
             flags: packet[5],
             render_delay_ms: u16::from_le_bytes([packet[6], packet[7]]),
+            rx_kbps_div8,
+            jitter_ms,
         })
+    }
+
+    pub fn reported_rx_bps(self) -> Option<u32> {
+        if self.rx_kbps_div8 > 0 {
+            Some(u32::from(self.rx_kbps_div8).saturating_mul(8_000))
+        } else {
+            None
+        }
     }
 
     pub fn requests_keyframe(self) -> bool {
