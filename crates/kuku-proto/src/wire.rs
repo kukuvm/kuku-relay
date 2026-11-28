@@ -28,13 +28,69 @@ pub const OP_CURSOR_SHAPE_SYNC: u8 = 0x08;
 pub const OP_VIDEO_FRAME: u8 = 0x10;
 /// Upstream video frame acknowledgement & keyframe request (`ch-video` QoS feedback).
 pub const OP_VIDEO_ACK: u8 = 0x11;
+/// Downstream 12-byte pipeline stage latency & FEC/QoS telemetry packet (`ch-ctrl`).
+pub const OP_QOS_TELEMETRY: u8 = 0x12;
 /// Flag bit in `VideoFrameAck::flags` requesting an immediate keyframe (IDR / full frame).
 pub const VIDEO_ACK_FLAG_REQUEST_KEYFRAME: u8 = 0x01;
+/// Flag bit in `VideoFrameAck::flags` signaling UDP fragment loss observed by the receiver.
+pub const VIDEO_ACK_FLAG_UDP_LOSS_HINT: u8 = 0x02;
+/// Flag bit in `VideoFrameAck::flags` signaling that a lost UDP fragment was recovered via parity FEC.
+pub const VIDEO_ACK_FLAG_FEC_RECOVERED: u8 = 0x04;
 
 pub const VIDEO_HEADER_LEN: usize = 24;
 pub const VIDEO_ACK_LEN: usize = 8;
 pub const VIDEO_ACK_EXT_LEN: usize = 12;
+pub const QOS_TELEMETRY_LEN: usize = 12;
 pub const CURSOR_SHAPE_LEN: usize = 7;
+
+/// Explicit session health & negotiation lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLifecycleState {
+    #[default]
+    Idle,
+    Preflighting,
+    Signaling,
+    Negotiating,
+    Connected,
+    Degraded,
+    Reconnecting,
+    Closed,
+}
+
+impl SessionLifecycleState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Preflighting => "preflighting",
+            Self::Signaling => "signaling",
+            Self::Negotiating => "negotiating",
+            Self::Connected => "connected",
+            Self::Degraded => "degraded",
+            Self::Reconnecting => "reconnecting",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+/// Dirty bounding rectangle describing modified pixels between consecutive frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DirtyRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl DirtyRect {
+    pub fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    pub fn area(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
+}
 
 /// Standard remote desktop cursor shape identifier (`OP_CURSOR_SHAPE_SYNC = 0x08`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -567,5 +623,113 @@ impl VideoFrameAck {
 
     pub fn requests_keyframe(self) -> bool {
         (self.flags & VIDEO_ACK_FLAG_REQUEST_KEYFRAME) != 0
+    }
+
+    pub fn has_udp_loss_hint(self) -> bool {
+        (self.flags & VIDEO_ACK_FLAG_UDP_LOSS_HINT) != 0
+    }
+
+    pub fn has_fec_recovered(self) -> bool {
+        (self.flags & VIDEO_ACK_FLAG_FEC_RECOVERED) != 0
+    }
+}
+
+/// Flag bit in `QosPipelineTelemetry::flags` indicating parity FEC is currently active.
+pub const QOS_TELEMETRY_FLAG_FEC_ACTIVE: u8 = 0x01;
+/// Flag bit in `QosPipelineTelemetry::flags` indicating the link is operating in degraded congestion protection.
+pub const QOS_TELEMETRY_FLAG_DEGRADED: u8 = 0x02;
+/// Flag bit in `QosPipelineTelemetry::flags` indicating capture is idling in `still_fps` power/bandwidth save mode.
+pub const QOS_TELEMETRY_FLAG_STILL_MODE: u8 = 0x04;
+
+/// Compact 12-byte downstream telemetry packet (`OP_QOS_TELEMETRY = 0x12`) reporting per-stage
+/// host pipeline latency (`0.1ms` units), active quality tier, FEC group size, and RTX budget debt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QosPipelineTelemetry {
+    pub flags: u8,
+    pub quality_tier: u8,
+    pub fec_group_size: u8,
+    pub capture_tenths_ms: u16,
+    pub encode_tenths_ms: u16,
+    pub pacer_tenths_ms: u16,
+    pub rtx_debt_kb: u16,
+}
+
+impl QosPipelineTelemetry {
+    pub fn encode(&self) -> [u8; QOS_TELEMETRY_LEN] {
+        let mut out = [0u8; QOS_TELEMETRY_LEN];
+        out[0] = OP_QOS_TELEMETRY;
+        out[1] = self.flags;
+        out[2] = self.quality_tier;
+        out[3] = self.fec_group_size;
+        out[4..6].copy_from_slice(&self.capture_tenths_ms.to_le_bytes());
+        out[6..8].copy_from_slice(&self.encode_tenths_ms.to_le_bytes());
+        out[8..10].copy_from_slice(&self.pacer_tenths_ms.to_le_bytes());
+        out[10..12].copy_from_slice(&self.rtx_debt_kb.to_le_bytes());
+        out
+    }
+
+    pub fn decode(packet: &[u8]) -> Result<Self, KrpError> {
+        if packet.len() < QOS_TELEMETRY_LEN || packet[0] != OP_QOS_TELEMETRY {
+            return Err(KrpError::InvalidWirePacket(
+                "invalid QoS pipeline telemetry packet".into(),
+            ));
+        }
+        Ok(Self {
+            flags: packet[1],
+            quality_tier: packet[2],
+            fec_group_size: packet[3],
+            capture_tenths_ms: u16::from_le_bytes([packet[4], packet[5]]),
+            encode_tenths_ms: u16::from_le_bytes([packet[6], packet[7]]),
+            pacer_tenths_ms: u16::from_le_bytes([packet[8], packet[9]]),
+            rtx_debt_kb: u16::from_le_bytes([packet[10], packet[11]]),
+        })
+    }
+
+    pub fn fec_active(self) -> bool {
+        (self.flags & QOS_TELEMETRY_FLAG_FEC_ACTIVE) != 0
+    }
+
+    pub fn is_degraded(self) -> bool {
+        (self.flags & QOS_TELEMETRY_FLAG_DEGRADED) != 0
+    }
+
+    pub fn is_still_mode(self) -> bool {
+        (self.flags & QOS_TELEMETRY_FLAG_STILL_MODE) != 0
+    }
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn qos_pipeline_telemetry_and_ack_flags_roundtrip() {
+        let telem = QosPipelineTelemetry {
+            flags: QOS_TELEMETRY_FLAG_FEC_ACTIVE | QOS_TELEMETRY_FLAG_STILL_MODE,
+            quality_tier: 2,
+            fec_group_size: 4,
+            capture_tenths_ms: 18,
+            encode_tenths_ms: 42,
+            pacer_tenths_ms: 9,
+            rtx_debt_kb: 16,
+        };
+        let bytes = telem.encode();
+        let decoded = QosPipelineTelemetry::decode(&bytes).expect("decode telemetry");
+        assert_eq!(decoded, telem);
+        assert!(decoded.fec_active());
+        assert!(!decoded.is_degraded());
+        assert!(decoded.is_still_mode());
+
+        let ack = VideoFrameAck {
+            acked_seq: 99,
+            flags: VIDEO_ACK_FLAG_UDP_LOSS_HINT | VIDEO_ACK_FLAG_FEC_RECOVERED,
+            render_delay_ms: 5,
+            rx_kbps_div8: 500,
+            jitter_ms: 11,
+        };
+        let ack_dec = VideoFrameAck::decode(&ack.encode_auto()).expect("decode ack");
+        assert!(!ack_dec.requests_keyframe());
+        assert!(ack_dec.has_udp_loss_hint());
+        assert!(ack_dec.has_fec_recovered());
     }
 }

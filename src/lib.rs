@@ -150,6 +150,7 @@ pub struct RelayState {
     pub total_bytes_relayed: AtomicU64,
     pub rx_bytes_total: AtomicU64,
     pub tx_bytes_total: AtomicU64,
+    pub udp_migrations_total: AtomicU64,
     pub max_sessions: AtomicU32,
     pub max_bandwidth_mbps: AtomicU32,
     pub draining: AtomicBool,
@@ -222,6 +223,7 @@ impl RelayState {
             total_bytes_relayed: AtomicU64::new(0),
             rx_bytes_total: AtomicU64::new(0),
             tx_bytes_total: AtomicU64::new(0),
+            udp_migrations_total: AtomicU64::new(0),
             max_sessions: AtomicU32::new(opts.max_sessions.clamp(10, 100_000)),
             max_bandwidth_mbps: AtomicU32::new(opts.max_bandwidth_mbps.clamp(10, 100_000)),
             draining: AtomicBool::new(false),
@@ -683,10 +685,13 @@ async fn pump_udp_relay(
     mut stop_rx: watch::Receiver<bool>,
 ) {
     use kuku_remote::udp_fast::{
-        KRP_UDP_MAGIC, UDP_PKT_CTRL_INPUT, UDP_PKT_PROBE, UDP_PKT_PROBE_ACK, UDP_PKT_RELAY_BIND,
-        UDP_PKT_RELAY_BIND_ACK, UDP_PKT_VIDEO_FRAG,
+        KRP_UDP_MAGIC, UDP_PKT_CTRL_INPUT, UDP_PKT_EDGE_ECHO_REQ, UDP_PKT_PROBE,
+        UDP_PKT_PROBE_ACK, UDP_PKT_RELAY_BIND, UDP_PKT_RELAY_BIND_ACK, UDP_PKT_VIDEO_FEC_PARITY,
+        UDP_PKT_VIDEO_FRAG, UDP_PKT_VIDEO_NACK, UDP_PKT_VIDEO_RTX, build_edge_echo_response,
     };
     let mut buf = [0u8; 2048];
+    let mut echo_window_started = Instant::now();
+    let mut echo_count_in_window = 0u32;
     loop {
         tokio::select! {
             biased;
@@ -701,6 +706,23 @@ async fn pump_udp_relay(
                 }
                 let kind = buf[2];
                 let dir = buf[3];
+
+                // Stateless non-amplifying UDP preflight & STUN-like NAT mapping echo (`28B <= 36B` request).
+                // Capped to 2,000 echoes/sec per socket to eliminate reflection or CPU flood abuse.
+                if kind == UDP_PKT_EDGE_ECHO_REQ {
+                    if echo_window_started.elapsed() >= Duration::from_secs(1) {
+                        echo_window_started = Instant::now();
+                        echo_count_in_window = 0;
+                    }
+                    if echo_count_in_window < 2_000 {
+                        echo_count_in_window += 1;
+                        if let Some(resp) = build_edge_echo_response(&buf[..n], src_addr) {
+                            let _ = udp.send_to(&resp, src_addr).await;
+                        }
+                    }
+                    continue;
+                }
+
                 let Ok(sid_bytes) = <[u8; 8]>::try_from(&buf[4..12]) else {
                     continue;
                 };
@@ -712,16 +734,26 @@ async fn pump_udp_relay(
                         continue;
                     }
                     let mut ack_ok = false;
+                    let mut migrated = false;
                     if let Ok(mut guard) = state.udp_shards[sidx].write() {
                         if let Some(pair) = guard.get_mut(&udp_sid) {
                             if dir == 1 && constant_time_eq(&buf[20..36], &pair.host_bind_mac) {
+                                if pair.host_addr.is_some_and(|prev| prev != src_addr) {
+                                    migrated = true;
+                                }
                                 pair.host_addr = Some(src_addr);
                                 ack_ok = true;
                             } else if dir == 0 && constant_time_eq(&buf[20..36], &pair.ctrl_bind_mac) {
+                                if pair.ctrl_addr.is_some_and(|prev| prev != src_addr) {
+                                    migrated = true;
+                                }
                                 pair.ctrl_addr = Some(src_addr);
                                 ack_ok = true;
                             }
                         }
+                    }
+                    if migrated {
+                        state.udp_migrations_total.fetch_add(1, Ordering::Relaxed);
                     }
                     if ack_ok {
                         let mut ack = [0u8; 20];
@@ -736,7 +768,13 @@ async fn pump_udp_relay(
 
                 if !matches!(
                     kind,
-                    UDP_PKT_PROBE | UDP_PKT_PROBE_ACK | UDP_PKT_CTRL_INPUT | UDP_PKT_VIDEO_FRAG
+                    UDP_PKT_PROBE
+                        | UDP_PKT_PROBE_ACK
+                        | UDP_PKT_CTRL_INPUT
+                        | UDP_PKT_VIDEO_FRAG
+                        | UDP_PKT_VIDEO_FEC_PARITY
+                        | UDP_PKT_VIDEO_NACK
+                        | UDP_PKT_VIDEO_RTX
                 ) {
                     continue;
                 }
@@ -1028,6 +1066,7 @@ async fn api_healthz(State(state): State<Arc<RelayState>>) -> Response {
         "active_sessions": active,
         "max_sessions": max_sessions,
         "total_bytes_relayed": state.total_bytes_relayed.load(Ordering::Relaxed),
+        "udp_migrations_total": state.udp_migrations_total.load(Ordering::Relaxed),
         "uptime_secs": state.started_at.elapsed().as_secs(),
         "binary_version": state.binary_version,
         "auto_update_enabled": state.auto_update_enabled.load(Ordering::Relaxed),
@@ -2199,6 +2238,59 @@ mod tests {
             }
         }
         assert_eq!(assembled.unwrap(), video_payload);
+
+        // 4. Stateless Edge Echo preflight returns non-amplifying 28B reflex address
+        let echo_req = kuku_remote::udp_fast::build_edge_echo_request(0x1357_2468, 42);
+        ctrl_udp.send_to(&echo_req, relay_udp_addr).await.unwrap();
+        let (en, _) = tokio::time::timeout(Duration::from_secs(1), ctrl_udp.recv_from(&mut tmp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(en, 28);
+        let (ets, obs) =
+            kuku_remote::udp_fast::parse_edge_echo_response(&tmp[..en], 0x1357_2468).unwrap();
+        assert_eq!(ets, 42);
+        assert_eq!(obs.unwrap().port(), ctrl_udp.local_addr().unwrap().port());
+
+        // 5. Seamless Wi-Fi -> 5G Active UDP Migration + Selective NACK/RTX forwarding
+        let roamed_ctrl_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        assert_ne!(
+            roamed_ctrl_udp.local_addr().unwrap(),
+            ctrl_udp.local_addr().unwrap()
+        );
+        roamed_ctrl_udp
+            .send_to(&build_relay_bind_datagram(false, udp_sid, 2, &ctrl_mac), relay_udp_addr)
+            .await
+            .unwrap();
+        let (rn, _) =
+            tokio::time::timeout(Duration::from_secs(1), roamed_ctrl_udp.recv_from(&mut tmp))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(tmp[2], UDP_PKT_RELAY_BIND_ACK);
+        assert_eq!(rn, 20);
+        assert_eq!(state.udp_migrations_total.load(Ordering::Relaxed), 1);
+
+        // Selective NACK from roamed controller reaches host, and RTX from host reaches roamed controller!
+        let nack_pkt = kuku_remote::udp_fast::seal_client_video_nack(&ctrl_cipher, 10, &[1]).unwrap();
+        roamed_ctrl_udp.send_to(&nack_pkt, relay_udp_addr).await.unwrap();
+        let (nn, _) = tokio::time::timeout(Duration::from_secs(1), host_udp.recv_from(&mut tmp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&tmp[..nn], nack_pkt.as_slice());
+
+        let rtx_pkt = host_cipher
+            .seal_datagram(kuku_remote::udp_fast::UDP_PKT_VIDEO_RTX, 1, &[10, 0, 0, 0, 1, 0, 2, 0, 0x99])
+            .unwrap();
+        host_udp.send_to(&rtx_pkt, relay_udp_addr).await.unwrap();
+        let (rxn, _) =
+            tokio::time::timeout(Duration::from_secs(1), roamed_ctrl_udp.recv_from(&mut tmp))
+                .await
+                .unwrap()
+                .unwrap();
+        let (rx_kind, _) = open_host_datagram(&ctrl_cipher, &tmp[..rxn]).unwrap();
+        assert_eq!(rx_kind, kuku_remote::udp_fast::UDP_PKT_VIDEO_RTX);
 
         let _ = stop_tx.send(());
     }

@@ -32,11 +32,14 @@ pub use cloud::{
 pub use policy::{EntitlementPolicy, KUKU_APP_DISPLAY_VERSION};
 pub use url::{RemoteAppLaunchUri, is_safe_package_name, normalize_orientation, percent_decode, percent_encode};
 pub use wire::{
-    CURSOR_SHAPE_LEN, CursorShapeKind, CursorShapeSync, KrpInputPacket, NavActionCode,
+    CURSOR_SHAPE_LEN, CursorShapeKind, CursorShapeSync, DirtyRect, KrpInputPacket, NavActionCode,
     OP_CURSOR_SHAPE_SYNC, OP_INPUT_GAMEPAD, OP_INPUT_HID_KEY, OP_INPUT_MULTITOUCH,
     OP_INPUT_NAV_ACTION, OP_INPUT_POINTER_MOUSE, OP_INPUT_TEXT_COMMIT, OP_INPUT_WHEEL_SCROLL,
-    OP_VIDEO_ACK, OP_VIDEO_FRAME, VIDEO_ACK_EXT_LEN, VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
-    VIDEO_ACK_LEN, VIDEO_HEADER_LEN, VideoFrameAck, VideoFrameCodec, VideoFrameHeader,
+    OP_QOS_TELEMETRY, OP_VIDEO_ACK, OP_VIDEO_FRAME, QOS_TELEMETRY_FLAG_DEGRADED,
+    QOS_TELEMETRY_FLAG_FEC_ACTIVE, QOS_TELEMETRY_FLAG_STILL_MODE, QOS_TELEMETRY_LEN,
+    QosPipelineTelemetry, SessionLifecycleState, VIDEO_ACK_EXT_LEN, VIDEO_ACK_FLAG_FEC_RECOVERED,
+    VIDEO_ACK_FLAG_REQUEST_KEYFRAME, VIDEO_ACK_FLAG_UDP_LOSS_HINT, VIDEO_ACK_LEN,
+    VIDEO_HEADER_LEN, VideoFrameAck, VideoFrameCodec, VideoFrameHeader,
 };
 
 pub const KRP_PROTOCOL_VERSION: u32 = 1;
@@ -380,6 +383,10 @@ pub enum KrpRpcRequest {
         /// relay verification. Defeats both passive sniffing and active X25519 MITM by a rogue relay.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pin_channel_binding_hex: Option<String>,
+        /// Short-lived HMAC session resume ticket (or transcript-bound proof on relay) issued by
+        /// the host in `Welcome`, enabling instant zero-prompt seamless network-switch recovery.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reconnect_ticket: Option<String>,
     },
     ListTargets,
     StartTarget {
@@ -520,6 +527,10 @@ pub enum KrpRpcMessage {
         /// Per-session 32-byte ChaCha20-Poly1305 hex key authenticating `KRP-UDP` datagrams.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         udp_key_hex: Option<String>,
+        /// Host-minted 15-minute HMAC resume ticket allowing seamless Wi-Fi <-> 5G auto-reconnect
+        /// without re-prompting manual host approval or expiring 5-minute dynamic tokens.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reconnect_ticket: Option<String>,
     },
     TargetsSnapshot {
         targets: Vec<RemoteTargetSummary>,
@@ -775,6 +786,7 @@ mod tests {
             created_at_ms: 1_000,
             relay_node_id: Some("hk-edge-1".into()),
             official_verified: true,
+            standby_candidates: Vec::new(),
         };
         assert_eq!(
             ticket.controller_ws_url(),

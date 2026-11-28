@@ -16,9 +16,11 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use kuku_apk::sha256_file_hex;
 use kuku_proto::{
-    CursorShapeSync, EntitlementPolicy, KRP_PROTOCOL_VERSION, KrpInputPacket, KrpRpcMessage,
-    KrpRpcRequest, OP_VIDEO_ACK, RemoteAppEntry, RemoteFileEntry, RemoteTargetSummary,
-    StreamQualityPreset, VideoFrameAck, VideoFrameCodec, VideoFrameHeader,
+    CursorShapeSync, DirtyRect, EntitlementPolicy, KRP_PROTOCOL_VERSION, KrpInputPacket,
+    KrpRpcMessage, KrpRpcRequest, OP_VIDEO_ACK, QOS_TELEMETRY_FLAG_DEGRADED,
+    QOS_TELEMETRY_FLAG_FEC_ACTIVE, QOS_TELEMETRY_FLAG_STILL_MODE, QosPipelineTelemetry,
+    RemoteAppEntry, RemoteFileEntry, RemoteTargetSummary, StreamQualityPreset, VideoFrameAck,
+    VideoFrameCodec, VideoFrameHeader,
 };
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -31,6 +33,73 @@ use crate::ws::{
 };
 
 type PeerAuthFailureMap = Arc<Mutex<HashMap<IpAddr, (u8, Instant)>>>;
+
+fn host_reconnect_secret() -> &'static [u8; 32] {
+    static SECRET: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    SECRET.get_or_init(|| {
+        let mut s = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut s);
+        s
+    })
+}
+
+const HOST_RECONNECT_TICKET_TTL_SECS: u64 = 15 * 60;
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn mint_host_reconnect_ticket(host_id: &str, account_uid: Option<&str>) -> String {
+    let exp = now_unix_secs().saturating_add(HOST_RECONNECT_TICKET_TTL_SECS);
+    let uid = account_uid.unwrap_or("-");
+    let payload = format!("krp-reconn-v1:{host_id}:{uid}:{exp}");
+    let sig = kuku_proto::hmac_sha256_hex(host_reconnect_secret(), payload.as_bytes());
+    format!("{exp}.{sig}")
+}
+
+fn verify_host_reconnect_ticket(
+    host_id: &str,
+    account_uid: Option<&str>,
+    supplied: Option<&str>,
+    e2ee_transcript_id: Option<&[u8; 32]>,
+) -> bool {
+    let Some(raw) = supplied.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let (base_ticket, bound_proof) = match e2ee_transcript_id {
+        Some(_) => match raw.split_once(':') {
+            Some((t, p)) => (t.trim(), Some(p.trim())),
+            None => return false,
+        },
+        None => (raw, None),
+    };
+    let Some((exp_s, sig_hex)) = base_ticket.split_once('.') else {
+        return false;
+    };
+    let Ok(exp) = exp_s.parse::<u64>() else {
+        return false;
+    };
+    if now_unix_secs() > exp {
+        return false;
+    }
+    let uid = account_uid.unwrap_or("-");
+    let payload = format!("krp-reconn-v1:{host_id}:{uid}:{exp}");
+    let expected_sig = kuku_proto::hmac_sha256_hex(host_reconnect_secret(), payload.as_bytes());
+    if !crate::e2ee::verify_exact_pin_channel_binding(
+        &[0x4Bu8; 32],
+        & crate::e2ee::compute_pin_channel_binding(&[0x4Bu8; 32], &sig_hex.to_ascii_lowercase()),
+        &expected_sig,
+    ) {
+        return false;
+    }
+    if let (Some(tid), Some(proof)) = (e2ee_transcript_id, bound_proof) {
+        return crate::e2ee::verify_exact_pin_channel_binding(tid, proof, base_ticket);
+    }
+    true
+}
 
 fn is_peer_rate_limited(map: &PeerAuthFailureMap, ip: Option<IpAddr>) -> bool {
     let Some(ip) = ip else {
@@ -300,6 +369,8 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn sign_out_host_account(&self, _caller_platform: &str) -> Result<(), String> {
         Err("remote_signout_unsupported".into())
     }
+    /// Wakes an idle (`still_fps`) capture/encoder pipeline immediately (`0ms`) when user input arrives.
+    fn wake_capture(&self, _target_id: &str, _moving_fps: u32) {}
     fn dispatch_input(&self, target_id: &str, packet: KrpInputPacket) -> Result<(), String>;
 }
 
@@ -563,6 +634,8 @@ enum ServerCtrlOutbound {
 struct ServerVideoOutbound {
     payload: Vec<u8>,
     seq: u32,
+    fec_group_size: u8,
+    target_bps: u32,
 }
 
 enum EncodeJobResult {
@@ -577,16 +650,22 @@ enum EncodeJobResult {
         rot: u16,
         res: Result<(Vec<u8>, bool, u32, u32), String>,
         encoder: Option<VideoToolboxH264Encoder>,
+        capture_tenths_ms: u16,
+        encode_tenths_ms: u16,
     },
     WanRgb565 {
         seq: u32,
         encoded: Vec<u8>,
         next_prev: Option<(u32, u32, Vec<u8>)>,
         unchanged: bool,
+        capture_tenths_ms: u16,
+        encode_tenths_ms: u16,
     },
     LanZlib {
         seq: u32,
         encoded: Vec<u8>,
+        capture_tenths_ms: u16,
+        encode_tenths_ms: u16,
     },
 }
 
@@ -629,6 +708,8 @@ async fn serve_krp_ws_stream(
     let mut h264_encoder: Option<VideoToolboxH264Encoder> = None;
     let mut h264_failed = false;
     let mut qos = VideoQosController::new_for_link(mask_outbound || !is_lan);
+    let mut cadence = AdaptiveFrameCadence::new(Instant::now());
+    let mut last_telemetry_at = Instant::now();
     let mut udp_inbound_rx: Option<mpsc::UnboundedReceiver<Vec<u8>>> = None;
     let mut last_sent_cursor: Option<CursorShapeSync> = None;
     let mut auto_clipboard_enabled = false;
@@ -749,7 +830,11 @@ async fn serve_krp_ws_stream(
                     let t_send = Instant::now();
                     let sent_over_udp = match active_udp_handle {
                         Some(ref uh) if uh.is_active() => {
-                            uh.try_send_video_frame(v.seq, &v.payload).await
+                            if v.target_bps > 0 {
+                                uh.update_rtx_bitrate_bps(v.target_bps);
+                            }
+                            uh.try_send_video_frame_with_fec(v.seq, &v.payload, v.fec_group_size)
+                                .await
                         }
                         _ => false,
                     };
@@ -774,7 +859,11 @@ async fn serve_krp_ws_stream(
                         let t_send = Instant::now();
                         let sent_over_udp = match active_udp_handle {
                             Some(ref uh) if uh.is_active() => {
-                                uh.try_send_video_frame(v.seq, &v.payload).await
+                                if v.target_bps > 0 {
+                                    uh.update_rtx_bitrate_bps(v.target_bps);
+                                }
+                                uh.try_send_video_frame_with_fec(v.seq, &v.payload, v.fec_group_size)
+                                    .await
                             }
                             _ => false,
                         };
@@ -831,6 +920,11 @@ async fn serve_krp_ws_stream(
                         }
                     } else if let Some(ref tid) = subscribed_target {
                         if let Ok(pkt) = KrpInputPacket::decode(&bin) {
+                            cadence.on_input(Instant::now());
+                            next_frame_at = tokio::time::Instant::now();
+                            let wake_fps =
+                                qos.effective_stream_fps(target_stream_fps, mask_outbound || !is_lan);
+                            backend.wake_capture(tid, wake_fps);
                             let _ = backend.dispatch_input(tid, pkt);
                         }
                     }
@@ -930,6 +1024,11 @@ async fn serve_krp_ws_stream(
                             }
                         } else if let Some(ref tid) = subscribed_target {
                             if let Ok(pkt) = KrpInputPacket::decode(&bin) {
+                                cadence.on_input(Instant::now());
+                                next_frame_at = tokio::time::Instant::now();
+                                let wake_fps = qos
+                                    .effective_stream_fps(target_stream_fps, mask_outbound || !is_lan);
+                                backend.wake_capture(tid, wake_fps);
                                 let _ = backend.dispatch_input(tid, pkt);
                             }
                         }
@@ -1016,6 +1115,7 @@ async fn serve_krp_ws_stream(
                         last_applied_hw_fps = 0;
                         last_applied_hw_max_h = u32::MAX;
                         next_frame_at = tokio::time::Instant::now();
+                        cadence = AdaptiveFrameCadence::new(Instant::now());
                         qos.reset_for_link(mask_outbound || !is_lan);
                         if let Some(ref tid) = subscribed_target {
                             backend.set_preferred_stream_hevc(tid, client_accepts_hevc);
@@ -1102,15 +1202,33 @@ async fn serve_krp_ws_stream(
                 } else {
                     0
                 };
-                let eff_hw_fps = qos.effective_stream_fps(target_stream_fps, is_wan_or_relay);
+                let moving_fps = qos.effective_stream_fps(target_stream_fps, is_wan_or_relay);
+                let eff_hw_fps = cadence.effective_fps(moving_fps, wall_now);
                 frame_interval = Duration::from_millis((1000 / eff_hw_fps.max(1)).max(6) as u64);
+                if wall_now.saturating_duration_since(last_telemetry_at)
+                    >= Duration::from_millis(800)
+                {
+                    last_telemetry_at = wall_now;
+                    let telem = qos.snapshot_telemetry(cadence.is_still(wall_now));
+                    send_ctrl!(ServerCtrlOutbound::Binary(telem.encode().to_vec()));
+                }
+
+                let session_policy = policy_override
+                    .clone()
+                    .unwrap_or_else(|| backend.entitlement_policy());
+                let clamp_policy_bps = |raw_bps: u32| -> u32 {
+                    let req_kbps = (raw_bps / 1000).max(100);
+                    let eff_kbps = session_policy.effective_bitrate_kbps(req_kbps, mask_outbound || !is_lan);
+                    eff_kbps.saturating_mul(1000).clamp(100_000, 40_000_000)
+                };
 
                 // Fast path: pre-encoded hardware H.264/HEVC (`ScreenCaptureKit` / `KuKuVM IOSurface` + `VideoToolbox` / `MediaCodec`)
                 let native_h264_ring = accepts_hw_video && backend.has_native_h264_ring(tid);
                 let mut sent_preencoded_h264 = false;
                 if accepts_hw_video && encode_task.is_none() {
-                    let target_bps =
-                        qos.target_h264_bitrate_bps(mask_outbound, is_lan, client_accepts_hevc);
+                    let target_bps = clamp_policy_bps(
+                        qos.target_h264_bitrate_bps(mask_outbound, is_lan, client_accepts_hevc),
+                    );
                     let hw_max_h = qos.target_max_height(base_max_h, false, is_wan_or_relay, true);
                     backend.set_h264_bitrate(tid, target_bps);
                     if eff_hw_fps != last_applied_hw_fps {
@@ -1128,6 +1246,7 @@ async fn serve_krp_ws_stream(
                         if video_tx.capacity() == 0 || !qos.can_send(Instant::now(), is_lan_direct) {
                             break;
                         }
+                        let t_ring = Instant::now();
                         let Some((hw_codec, ew, eh, s, rot, is_key, annex_b)) =
                             backend.latest_video_frame(tid, last_sent_seq)
                         else {
@@ -1136,6 +1255,9 @@ async fn serve_krp_ws_stream(
                         if annex_b.is_empty() {
                             break;
                         }
+                        let cap_tenths = duration_to_tenths_ms(t_ring.elapsed());
+                        qos.record_stage_timings(cap_tenths, 12);
+                        cadence.on_frame_activity(true, Instant::now());
                         if is_key {
                             let _ = qos.take_force_keyframe();
                         }
@@ -1151,10 +1273,13 @@ async fn serve_krp_ws_stream(
                             payload_len: annex_b.len() as u32,
                         };
                         let encoded = hdr.encode_with_payload(&annex_b);
+                        let fec_grp = qos.fec_group_size();
                         if video_tx
                             .try_send(ServerVideoOutbound {
                                 payload: encoded,
                                 seq: s,
+                                fec_group_size: fec_grp,
+                                target_bps,
                             })
                             .is_ok()
                         {
@@ -1175,6 +1300,9 @@ async fn serve_krp_ws_stream(
                 {
                     if let Some(seq) = backend.latest_frame_seq(tid) {
                         if seq != last_sent_seq || force_kf_pending {
+                            if seq != last_sent_seq {
+                                cadence.on_frame_activity(true, wall_now);
+                            }
                             next_frame_at = (next_frame_at + frame_interval).max(now);
                             let is_first = last_sent_seq == 0;
                             let want_h264 = cfg!(any(target_os = "macos", target_os = "windows"))
@@ -1183,14 +1311,22 @@ async fn serve_krp_ws_stream(
                                 && (mask_outbound || !is_loopback);
 
                             if !mask_outbound && is_loopback && base_max_h == 0 && !want_h264 {
+                                let t_cap = Instant::now();
                                 if let Some((w, h, s, rot, rgba)) = backend.latest_rgba_frame(tid) {
+                                    let cap_tenths = duration_to_tenths_ms(t_cap.elapsed());
+                                    let t_enc = Instant::now();
                                     let _ = qos.take_force_keyframe();
                                     let encoded = encode_raw_video_frame_packet(&rgba, w, h, s, rot);
+                                    let enc_tenths = duration_to_tenths_ms(t_enc.elapsed());
+                                    qos.record_stage_timings(cap_tenths, enc_tenths);
+                                    let fec_grp = qos.fec_group_size();
                                     if !encoded.is_empty()
                                         && video_tx
                                             .try_send(ServerVideoOutbound {
                                                 payload: encoded,
                                                 seq: s,
+                                                fec_group_size: fec_grp,
+                                                target_bps: 0,
                                             })
                                             .is_ok()
                                     {
@@ -1209,15 +1345,16 @@ async fn serve_krp_ws_stream(
                                         is_wan_or_relay,
                                         true,
                                     );
-                                    let target_bps = qos.target_h264_bitrate_bps(
+                                    let target_bps = clamp_policy_bps(qos.target_h264_bitrate_bps(
                                         mask_outbound,
                                         is_lan,
                                         client_accepts_hevc,
-                                    );
+                                    ));
                                     let stream_fps = eff_hw_fps;
                                     let prefer_hevc = client_accepts_hevc;
                                     let mut enc_opt = h264_encoder.take();
                                     encode_task = Some(tokio::task::spawn_blocking(move || {
+                                        let t_cap = Instant::now();
                                         let Some((w, h, s, rot, rgba)) = b.latest_rgba_frame(&tid_owned) else {
                                             return EncodeJobResult::Skipped {
                                                 encoder: enc_opt,
@@ -1225,6 +1362,8 @@ async fn serve_krp_ws_stream(
                                                 restore_force_kf: had_force_kf,
                                             };
                                         };
+                                        let capture_tenths_ms = duration_to_tenths_ms(t_cap.elapsed());
+                                        let t_enc = Instant::now();
                                         let (ew, eh, scaled) =
                                             downscale_rgba_if_needed(&rgba, w, h, max_h);
                                         let src = scaled.as_deref().unwrap_or(&rgba);
@@ -1248,12 +1387,15 @@ async fn serve_krp_ws_stream(
                                             }
                                             None => Err("VideoToolbox init failed".to_owned()),
                                         };
+                                        let encode_tenths_ms = duration_to_tenths_ms(t_enc.elapsed());
                                         EncodeJobResult::H264 {
                                             codec: out_codec,
                                             seq: s,
                                             rot,
                                             res,
                                             encoder: enc_opt,
+                                            capture_tenths_ms,
+                                            encode_tenths_ms,
                                         }
                                     }));
                                 } else if is_wan_or_relay {
@@ -1266,6 +1408,7 @@ async fn serve_krp_ws_stream(
                                     let cur_tier = qos.current_tier();
                                     let prev_opt = if force_kf { None } else { prev_rgb565.take() };
                                     encode_task = Some(tokio::task::spawn_blocking(move || {
+                                        let t_cap = Instant::now();
                                         let Some((w, h, s, rot, rgba)) = b.latest_rgba_frame(&tid_owned) else {
                                             return EncodeJobResult::Skipped {
                                                 encoder: None,
@@ -1273,19 +1416,25 @@ async fn serve_krp_ws_stream(
                                                 restore_force_kf: had_force_kf,
                                             };
                                         };
+                                        let capture_tenths_ms = duration_to_tenths_ms(t_cap.elapsed());
+                                        let t_enc = Instant::now();
                                         let (encoded, next_prev, unchanged) =
                                             encode_wan_rgb565_packet_quantized(
                                                 &rgba, w, h, s, rot, max_h, cur_tier, prev_opt,
                                             );
+                                        let encode_tenths_ms = duration_to_tenths_ms(t_enc.elapsed());
                                         EncodeJobResult::WanRgb565 {
                                             seq: s,
                                             encoded,
                                             next_prev,
                                             unchanged,
+                                            capture_tenths_ms,
+                                            encode_tenths_ms,
                                         }
                                     }));
                                 } else {
                                     encode_task = Some(tokio::task::spawn_blocking(move || {
+                                        let t_cap = Instant::now();
                                         let Some((w, h, s, rot, rgba)) = b.latest_rgba_frame(&tid_owned) else {
                                             return EncodeJobResult::Skipped {
                                                 encoder: None,
@@ -1293,10 +1442,18 @@ async fn serve_krp_ws_stream(
                                                 restore_force_kf: had_force_kf,
                                             };
                                         };
+                                        let capture_tenths_ms = duration_to_tenths_ms(t_cap.elapsed());
+                                        let t_enc = Instant::now();
                                         let encoded = encode_video_frame_packet(
                                             &rgba, w, h, s, rot, base_max_h,
                                         );
-                                        EncodeJobResult::LanZlib { seq: s, encoded }
+                                        let encode_tenths_ms = duration_to_tenths_ms(t_enc.elapsed());
+                                        EncodeJobResult::LanZlib {
+                                            seq: s,
+                                            encoded,
+                                            capture_tenths_ms,
+                                            encode_tenths_ms,
+                                        }
                                     }));
                                 }
                             }
@@ -1343,6 +1500,11 @@ async fn serve_krp_ws_stream(
                             }
                         } else if let Some(ref tid) = subscribed_target {
                             if let Ok(pkt) = KrpInputPacket::decode(&bin) {
+                                cadence.on_input(Instant::now());
+                                next_frame_at = tokio::time::Instant::now();
+                                let wake_fps = qos
+                                    .effective_stream_fps(target_stream_fps, mask_outbound || !is_lan);
+                                backend.wake_capture(tid, wake_fps);
                                 let _ = backend.dispatch_input(tid, pkt);
                             }
                         }
@@ -1385,6 +1547,8 @@ async fn serve_krp_ws_stream(
             }, if encode_task.is_some() => {
                 encode_task = None;
                 if let Ok(job_out) = enc_done {
+                    let fec_grp = qos.fec_group_size();
+                    let cur_bps = qos.target_h264_bitrate_bps(mask_outbound, is_lan, client_accepts_hevc);
                     match job_out {
                         EncodeJobResult::Skipped {
                             encoder,
@@ -1401,9 +1565,19 @@ async fn serve_krp_ws_stream(
                                 qos.force_keyframe = true;
                             }
                         }
-                        EncodeJobResult::H264 { codec, seq, rot, res, encoder } => match res {
+                        EncodeJobResult::H264 {
+                            codec,
+                            seq,
+                            rot,
+                            res,
+                            encoder,
+                            capture_tenths_ms,
+                            encode_tenths_ms,
+                        } => match res {
                             Ok((annex_b, is_key, ew, eh)) => {
                                 h264_encoder = encoder;
+                                qos.record_stage_timings(capture_tenths_ms, encode_tenths_ms);
+                                cadence.on_frame_activity(true, Instant::now());
                                 let hdr = VideoFrameHeader {
                                     codec,
                                     keyframe: is_key,
@@ -1417,7 +1591,12 @@ async fn serve_krp_ws_stream(
                                 };
                                 let encoded = hdr.encode_with_payload(&annex_b);
                                 if video_tx
-                                    .try_send(ServerVideoOutbound { payload: encoded, seq })
+                                    .try_send(ServerVideoOutbound {
+                                        payload: encoded,
+                                        seq,
+                                        fec_group_size: fec_grp,
+                                        target_bps: cur_bps,
+                                    })
                                     .is_ok()
                                 {
                                     last_sent_seq = seq;
@@ -1428,22 +1607,48 @@ async fn serve_krp_ws_stream(
                                 h264_failed = true;
                             }
                         },
-                        EncodeJobResult::WanRgb565 { seq, encoded, next_prev, unchanged } => {
+                        EncodeJobResult::WanRgb565 {
+                            seq,
+                            encoded,
+                            next_prev,
+                            unchanged,
+                            capture_tenths_ms,
+                            encode_tenths_ms,
+                        } => {
                             prev_rgb565 = next_prev;
+                            qos.record_stage_timings(capture_tenths_ms, encode_tenths_ms);
+                            cadence.on_frame_activity(!unchanged, Instant::now());
                             if unchanged {
                                 last_sent_seq = seq;
                             } else if !encoded.is_empty()
                                 && video_tx
-                                    .try_send(ServerVideoOutbound { payload: encoded, seq })
+                                    .try_send(ServerVideoOutbound {
+                                        payload: encoded,
+                                        seq,
+                                        fec_group_size: fec_grp,
+                                        target_bps: cur_bps,
+                                    })
                                     .is_ok()
                             {
                                 last_sent_seq = seq;
                             }
                         }
-                        EncodeJobResult::LanZlib { seq, encoded } => {
+                        EncodeJobResult::LanZlib {
+                            seq,
+                            encoded,
+                            capture_tenths_ms,
+                            encode_tenths_ms,
+                        } => {
+                            qos.record_stage_timings(capture_tenths_ms, encode_tenths_ms);
+                            cadence.on_frame_activity(true, Instant::now());
                             if !encoded.is_empty()
                                 && video_tx
-                                    .try_send(ServerVideoOutbound { payload: encoded, seq })
+                                    .try_send(ServerVideoOutbound {
+                                        payload: encoded,
+                                        seq,
+                                        fec_group_size: fec_grp,
+                                        target_bps: cur_bps,
+                                    })
                                     .is_ok()
                             {
                                 last_sent_seq = seq;
@@ -1461,7 +1666,14 @@ async fn serve_krp_ws_stream(
     }
     drop(ctrl_tx);
     drop(video_tx);
-    let _ = tokio::time::timeout(Duration::from_millis(200), writer_handle).await;
+    // Bounded session destroy timeout guard: prevent hung TCP close flushes from leaking tasks/sockets.
+    let writer_abort = writer_handle.abort_handle();
+    if tokio::time::timeout(Duration::from_secs(3), writer_handle)
+        .await
+        .is_err()
+    {
+        writer_abort.abort();
+    }
 
     for (_, up) in uploads.drain() {
         let _ = fs::remove_file(&up.temp_path);
@@ -1544,6 +1756,7 @@ async fn handle_rpc_text(
         security_pin,
         account_user_id,
         pin_channel_binding_hex,
+        reconnect_ticket,
         ..
     } = &req
     {
@@ -1611,7 +1824,16 @@ async fn handle_rpc_text(
             let supplied_any_credential =
                 supplied_bound_proof.is_some() || (e2ee_transcript_id.is_none() && supplied_raw_pin.is_some());
 
-            let verified_by_secret = if let Some(tid) = e2ee_transcript_id {
+            let (host_id_for_reconn, _, _) = backend.host_identity();
+            let verified_by_reconn = verify_host_reconnect_ticket(
+                &host_id_for_reconn,
+                account_user_id.as_deref(),
+                reconnect_ticket.as_deref(),
+                e2ee_transcript_id,
+            );
+            let verified_by_secret = if verified_by_reconn {
+                true
+            } else if let Some(tid) = e2ee_transcript_id {
                 // Over E2EE relay sessions, ONLY accept transcript-bound HMAC proofs so an active
                 // X25519 MITM relay cannot forward or replay credentials across two legs!
                 match supplied_bound_proof {
@@ -1705,6 +1927,7 @@ async fn handle_rpc_text(
         *failed_auth_attempts = 0;
         clear_peer_auth_failures(auth_failures, peer_ip);
         let (host_id, host_name, host_platform) = backend.host_identity();
+        let reconn = mint_host_reconnect_ticket(&host_id, account_user_id.as_deref());
         return (
             vec![KrpRpcMessage::Welcome {
                 host_id,
@@ -1715,6 +1938,7 @@ async fn handle_rpc_text(
                 targets: backend.list_targets(),
                 udp_port: None,
                 udp_key_hex: None,
+                reconnect_ticket: Some(reconn),
             }],
             false,
         );
@@ -2760,8 +2984,106 @@ fn rgba_to_rgb565(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     out
 }
 
+#[inline]
+fn duration_to_tenths_ms(dur: Duration) -> u16 {
+    (dur.as_micros() / 100).min(u16::MAX as u128) as u16
+}
+
+#[inline]
+fn ewma_u16(prev: u16, sample: u16) -> u16 {
+    if prev == 0 {
+        sample
+    } else {
+        ((u32::from(prev) * 7 + u32::from(sample) * 3) / 10).min(u16::MAX as u32) as u16
+    }
+}
+
+/// Computes the tight pixel bounding box ([`DirtyRect`]) and changed pixel count between two
+/// `RGB565` little-endian buffers (`width * height * 2` bytes each) using 64-bit word scanning.
+pub fn compute_dirty_rect_rgb565(
+    prev: &[u8],
+    cur: &[u8],
+    width: u32,
+    height: u32,
+) -> (DirtyRect, u32) {
+    if width == 0 || height == 0 {
+        return (DirtyRect::default(), 0);
+    }
+    let Some(expected_bytes) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(2))
+    else {
+        return (DirtyRect::default(), 0);
+    };
+    if prev.len() != expected_bytes || cur.len() != expected_bytes {
+        return (DirtyRect::default(), 0);
+    }
+    let row_bytes = (width as usize) * 2;
+    let mut min_x = u32::MAX;
+    let mut max_x = 0u32;
+    let mut min_y = u32::MAX;
+    let mut max_y = 0u32;
+    let mut changed_px = 0u32;
+
+    for y in 0..height {
+        let row_off = (y as usize) * row_bytes;
+        let rp = &prev[row_off..row_off + row_bytes];
+        let rc = &cur[row_off..row_off + row_bytes];
+        let mut x = 0u32;
+        let cp = rp.chunks_exact(8);
+        let cc = rc.chunks_exact(8);
+        let rp_rem = cp.remainder();
+        let rc_rem = cc.remainder();
+        let mut row_dirty = false;
+        for (a, b) in cp.zip(cc) {
+            let va = u64::from_ne_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+            let vb = u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            if va != vb {
+                row_dirty = true;
+                for sub in 0..4usize {
+                    let i = sub * 2;
+                    if a[i] != b[i] || a[i + 1] != b[i + 1] {
+                        let px_x = x + (sub as u32);
+                        min_x = min_x.min(px_x);
+                        max_x = max_x.max(px_x);
+                        changed_px = changed_px.saturating_add(1);
+                    }
+                }
+            }
+            x += 4;
+        }
+        for (sub, (pa, pb)) in rp_rem.chunks_exact(2).zip(rc_rem.chunks_exact(2)).enumerate() {
+            if pa[0] != pb[0] || pa[1] != pb[1] {
+                row_dirty = true;
+                let px_x = x + (sub as u32);
+                min_x = min_x.min(px_x);
+                max_x = max_x.max(px_x);
+                changed_px = changed_px.saturating_add(1);
+            }
+        }
+        if row_dirty {
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    }
+
+    if changed_px == 0 {
+        (DirtyRect::default(), 0)
+    } else {
+        (
+            DirtyRect {
+                x: min_x,
+                y: min_y,
+                width: max_x - min_x + 1,
+                height: max_y - min_y + 1,
+            },
+            changed_px,
+        )
+    }
+}
+
 /// Encodes an adaptive low-bandwidth WAN/4G packet using 16-bit RGB565 (with optional low-tier
-/// `RGB444`/`RGB454` bit-plane quantization + noise-gated XOR delta + Deflate).
+/// `RGB444`/`RGB454` bit-plane quantization + dirty-rect XOR delta + Deflate).
 /// Returns `(packet, next_prev_rgb565, unchanged_skip)`.
 #[cfg_attr(not(test), allow(dead_code))]
 fn encode_wan_rgb565_packet(
@@ -2806,28 +3128,32 @@ fn encode_wan_rgb565_packet_quantized(
 
     let (codec, raw_payload, keyframe) = match prev_opt {
         Some((pw, ph, ref prev)) if pw == ew && ph == eh && prev.len() == cur.len() => {
+            let (dirty, changed_px) = compute_dirty_rect_rgb565(prev, &cur, ew, eh);
+            if changed_px == 0 || dirty.is_empty() {
+                return (Vec::new(), Some((ew, eh, cur)), true);
+            }
             let mut delta = vec![0u8; cur.len()];
-            let mut changed_acc = 0u64;
-            let cur_chunks = cur.chunks_exact(8);
-            let prev_chunks = prev.chunks_exact(8);
-            let delta_chunks = delta.chunks_exact_mut(8);
+            let row_bytes = (ew as usize) * 2;
+            let y_start = dirty.y as usize;
+            let y_end = (y_start + (dirty.height as usize)).min(eh as usize);
+            let byte_start = y_start * row_bytes;
+            let byte_end = y_end * row_bytes;
+            let cur_slice = &cur[byte_start..byte_end];
+            let prev_slice = &prev[byte_start..byte_end];
+            let delta_slice = &mut delta[byte_start..byte_end];
+            let cur_chunks = cur_slice.chunks_exact(8);
+            let prev_chunks = prev_slice.chunks_exact(8);
+            let delta_chunks = delta_slice.chunks_exact_mut(8);
             let cur_rem = cur_chunks.remainder();
             let prev_rem = prev_chunks.remainder();
             for ((a, b), d) in cur_chunks.zip(prev_chunks).zip(delta_chunks) {
                 let va = u64::from_ne_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
                 let vb = u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-                let vx = va ^ vb;
-                changed_acc |= vx;
-                d.copy_from_slice(&vx.to_ne_bytes());
+                d.copy_from_slice(&(va ^ vb).to_ne_bytes());
             }
-            let tail_start = cur.len() - cur_rem.len();
+            let tail_start = delta_slice.len() - cur_rem.len();
             for i in 0..cur_rem.len() {
-                let vx = cur_rem[i] ^ prev_rem[i];
-                changed_acc |= u64::from(vx);
-                delta[tail_start + i] = vx;
-            }
-            if changed_acc == 0 {
-                return (Vec::new(), Some((ew, eh, cur)), true);
+                delta_slice[tail_start + i] = cur_rem[i] ^ prev_rem[i];
             }
             (VideoFrameCodec::ZlibRgb565Delta, delta, false)
         }
@@ -2863,14 +3189,126 @@ fn encode_wan_rgb565_packet_quantized(
     (hdr.encode_with_payload(&compressed), Some((ew, eh, cur)), false)
 }
 
+/// Token-debt byte budget ledger preventing PLI/IDR recovery bursts from overflowing congested
+/// cellular/relay bottleneck queues.
+#[derive(Debug, Clone)]
+pub(crate) struct RtxBudgetLedger {
+    cap_bytes_per_sec: f64,
+    burst_limit_bytes: usize,
+    debt_bytes: usize,
+    last_refill: Instant,
+    deferred_keyframes: u32,
+}
+
+impl RtxBudgetLedger {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            cap_bytes_per_sec: 128.0 * 1024.0,
+            burst_limit_bytes: 96 * 1024,
+            debt_bytes: 0,
+            last_refill: now,
+            deferred_keyframes: 0,
+        }
+    }
+
+    pub fn reset(&mut self, now: Instant) {
+        self.debt_bytes = 0;
+        self.last_refill = now;
+        self.deferred_keyframes = 0;
+    }
+
+    pub fn refill(&mut self, now: Instant, target_bitrate_bps: u32) {
+        let cap = ((target_bitrate_bps as f64) / 8.0 * 0.25).clamp(48.0 * 1024.0, 2.0 * 1024.0 * 1024.0);
+        self.cap_bytes_per_sec = cap;
+        self.burst_limit_bytes = ((cap * 0.85) as usize).max(48 * 1024);
+        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        if elapsed > 0.0 && self.debt_bytes > 0 {
+            let drained = (elapsed * self.cap_bytes_per_sec) as usize;
+            self.debt_bytes = self.debt_bytes.saturating_sub(drained);
+        }
+    }
+
+    pub fn can_admit_recovery(&mut self, now: Instant, target_bitrate_bps: u32) -> bool {
+        self.refill(now, target_bitrate_bps);
+        if self.debt_bytes <= self.burst_limit_bytes {
+            true
+        } else {
+            self.deferred_keyframes = self.deferred_keyframes.saturating_add(1);
+            false
+        }
+    }
+
+    pub fn charge_recovery_bytes(&mut self, bytes: usize, now: Instant, target_bitrate_bps: u32) {
+        self.refill(now, target_bitrate_bps);
+        let max_debt = self.burst_limit_bytes.saturating_mul(3);
+        self.debt_bytes = self.debt_bytes.saturating_add(bytes).min(max_debt);
+    }
+
+    pub fn debt_kb(&self) -> u16 {
+        (self.debt_bytes.div_ceil(1024)).min(u16::MAX as usize) as u16
+    }
+
+    #[cfg(test)]
+    pub fn deferred_count(&self) -> u32 {
+        self.deferred_keyframes
+    }
+}
+
+/// Adaptive capture cadence controller stepping between `still_fps` (`4 FPS` idle desktop) and
+/// `moving_fps` (`60–144 FPS`), with 0ms instant wakeup on incoming pointer/keyboard/touch input.
+#[derive(Debug, Clone)]
+pub(crate) struct AdaptiveFrameCadence {
+    still_fps: u32,
+    last_motion_at: Instant,
+    last_input_at: Instant,
+}
+
+impl AdaptiveFrameCadence {
+    const STILL_IDLE_THRESHOLD: Duration = Duration::from_millis(900);
+
+    pub fn new(now: Instant) -> Self {
+        Self {
+            still_fps: 4,
+            last_motion_at: now,
+            last_input_at: now,
+        }
+    }
+
+    pub fn on_input(&mut self, now: Instant) {
+        self.last_input_at = now;
+        self.last_motion_at = now;
+    }
+
+    pub fn on_frame_activity(&mut self, changed: bool, now: Instant) {
+        if changed {
+            self.last_motion_at = now;
+        }
+    }
+
+    pub fn is_still(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_motion_at) >= Self::STILL_IDLE_THRESHOLD
+            && now.saturating_duration_since(self.last_input_at) >= Self::STILL_IDLE_THRESHOLD
+    }
+
+    pub fn effective_fps(&self, moving_fps: u32, now: Instant) -> u32 {
+        let active = moving_fps.max(1);
+        if self.is_still(now) {
+            self.still_fps.min(active)
+        } else {
+            active
+        }
+    }
+}
+
 /// RustDesk `video_qos` + BBR-inspired closed-loop congestion & intelligent equilibrium controller.
 ///
 /// Combines 4 live signals to find the stable speed-vs-clarity sweet spot (`平衡点`):
 /// 1. Per-frame ACK queueing delay (`rtt_ms - baseline_rtt_ms`),
 /// 2. Socket write backpressure (`send_dur` — immediate detection when TCP `SO_SNDBUF` saturates),
 /// 3. Client-reported goodput (`rx_bps`) and frame arrival jitter (`jitter_ms`),
-/// 4. **Ceiling memory (`ceiling_tier` with 14s decay)** so once congestion is hit at tier `T`,
-///    the controller cruises smoothly at `T + 1` instead of oscillating up and lagging repeatedly!
+/// 4. **Ceiling memory (`ceiling_tier` with 14s decay)**, **600ms PLI storm guard + `RtxBudgetLedger`**,
+///    **per-minute downswitch rate limiter**, and **adaptive 0-RTT FEC suppression**.
 #[derive(Debug)]
 pub(crate) struct VideoQosController {
     in_flight: VecDeque<(u32, Instant, usize)>,
@@ -2884,6 +3322,14 @@ pub(crate) struct VideoQosController {
     consecutive_good: u8,
     quality_tier: u8, // 0 = 1080p+, 1 = 900p, 2 = 720p, 3 = 540p, 4 = 480p (Low), 5 = 360p (UltraLow)
     ceiling_tier: Option<(u8, Instant)>,
+    downswitch_times: VecDeque<Instant>,
+    fec: crate::udp_fast::FecSuppressionController,
+    rtx_budget: RtxBudgetLedger,
+    last_pli_keyframe_at: Option<Instant>,
+    pending_pli_recovery: bool,
+    ewma_capture_tenths_ms: u16,
+    ewma_encode_tenths_ms: u16,
+    ewma_pacer_tenths_ms: u16,
     preset: StreamQualityPreset,
     manual_max_height_px: Option<u32>,
     manual_bitrate_bps: Option<u32>,
@@ -2894,6 +3340,9 @@ impl VideoQosController {
     const MAX_TIER: u8 = 5;
     const IN_FLIGHT_SAFETY_TIMEOUT: Duration = Duration::from_millis(550);
     const CEILING_MEMORY_TTL: Duration = Duration::from_secs(14);
+    const MIN_KEYFRAME_INTERVAL: Duration = Duration::from_millis(600);
+    const DOWNSWITCH_WINDOW: Duration = Duration::from_secs(60);
+    const MAX_DOWNSWITCHES_PER_MIN: usize = 4;
 
     #[allow(dead_code)]
     pub fn new() -> Self {
@@ -2901,6 +3350,7 @@ impl VideoQosController {
     }
 
     pub fn new_for_link(is_wan_or_relay: bool) -> Self {
+        let now = Instant::now();
         Self {
             in_flight: VecDeque::with_capacity(16),
             peer_supports_ack: false,
@@ -2915,6 +3365,14 @@ impl VideoQosController {
             // cross slow cellular/relay links in <100ms, then ramp smoothly up or down to equilibrium!
             quality_tier: if is_wan_or_relay { 3 } else { 0 },
             ceiling_tier: None,
+            downswitch_times: VecDeque::with_capacity(8),
+            fec: crate::udp_fast::FecSuppressionController::default(),
+            rtx_budget: RtxBudgetLedger::new(now),
+            last_pli_keyframe_at: None,
+            pending_pli_recovery: false,
+            ewma_capture_tenths_ms: 0,
+            ewma_encode_tenths_ms: 0,
+            ewma_pacer_tenths_ms: 0,
             preset: StreamQualityPreset::Auto,
             manual_max_height_px: None,
             manual_bitrate_bps: None,
@@ -2929,6 +3387,7 @@ impl VideoQosController {
     }
 
     pub fn reset_for_link(&mut self, is_wan_or_relay: bool) {
+        let now = Instant::now();
         self.in_flight.clear();
         self.h264_active = false;
         self.is_wan_default = is_wan_or_relay;
@@ -2952,6 +3411,14 @@ impl VideoQosController {
             }
         };
         self.ceiling_tier = None;
+        self.downswitch_times.clear();
+        self.fec.reset();
+        self.rtx_budget.reset(now);
+        self.last_pli_keyframe_at = None;
+        self.pending_pli_recovery = false;
+        self.ewma_capture_tenths_ms = 0;
+        self.ewma_encode_tenths_ms = 0;
+        self.ewma_pacer_tenths_ms = 0;
         self.force_keyframe = true;
     }
 
@@ -2961,6 +3428,62 @@ impl VideoQosController {
 
     pub fn current_tier(&self) -> u8 {
         self.quality_tier
+    }
+
+    pub fn fec_group_size(&self) -> u8 {
+        self.fec.active_group_size()
+    }
+
+    pub fn record_stage_timings(&mut self, capture_tenths_ms: u16, encode_tenths_ms: u16) {
+        self.ewma_capture_tenths_ms = ewma_u16(self.ewma_capture_tenths_ms, capture_tenths_ms);
+        self.ewma_encode_tenths_ms = ewma_u16(self.ewma_encode_tenths_ms, encode_tenths_ms);
+    }
+
+    pub fn snapshot_telemetry(&self, still_mode: bool) -> QosPipelineTelemetry {
+        let mut flags = 0u8;
+        if self.fec.is_active() {
+            flags |= QOS_TELEMETRY_FLAG_FEC_ACTIVE;
+        }
+        let initial_tier = if self.is_wan_default { 3 } else { 0 };
+        if self.preset == StreamQualityPreset::Auto
+            && (self.quality_tier > initial_tier || self.ceiling_tier.is_some())
+        {
+            flags |= QOS_TELEMETRY_FLAG_DEGRADED;
+        }
+        if still_mode {
+            flags |= QOS_TELEMETRY_FLAG_STILL_MODE;
+        }
+        QosPipelineTelemetry {
+            flags,
+            quality_tier: self.quality_tier,
+            fec_group_size: self.fec.active_group_size(),
+            capture_tenths_ms: self.ewma_capture_tenths_ms,
+            encode_tenths_ms: self.ewma_encode_tenths_ms,
+            pacer_tenths_ms: self.ewma_pacer_tenths_ms,
+            rtx_debt_kb: self.rtx_budget.debt_kb(),
+        }
+    }
+
+    fn can_downswitch_tier(&mut self, now: Instant, emergency: bool) -> bool {
+        while let Some(&oldest) = self.downswitch_times.front() {
+            if now.saturating_duration_since(oldest) >= Self::DOWNSWITCH_WINDOW {
+                self.downswitch_times.pop_front();
+            } else {
+                break;
+            }
+        }
+        if emergency || self.downswitch_times.len() < Self::MAX_DOWNSWITCHES_PER_MIN {
+            if self.downswitch_times.len() < 16 {
+                self.downswitch_times.push_back(now);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn estimated_budget_bps(&self) -> u32 {
+        self.target_h264_bitrate_bps(self.is_wan_default, !self.is_wan_default, false)
     }
 
     fn max_in_flight_wan(&self) -> usize {
@@ -3008,6 +3531,7 @@ impl VideoQosController {
             StreamQualityPreset::Auto => self.quality_tier,
         };
         self.ceiling_tier = None;
+        self.downswitch_times.clear();
         self.force_keyframe = true;
     }
 
@@ -3034,10 +3558,21 @@ impl VideoQosController {
             self.in_flight.pop_front();
         }
         self.in_flight.push_back((seq, now, sent_bytes));
+        self.ewma_pacer_tenths_ms =
+            ewma_u16(self.ewma_pacer_tenths_ms, duration_to_tenths_ms(send_dur));
+        let est_bps = self.estimated_budget_bps();
+        if self.pending_pli_recovery {
+            self.pending_pli_recovery = false;
+            self.rtx_budget.charge_recovery_bytes(sent_bytes, now, est_bps);
+        } else {
+            self.rtx_budget.refill(now, est_bps);
+        }
         // Immediate TCP send-buffer saturation detection: if `write_all` stalled >= 28ms,
         // our encode rate exceeds bottleneck bandwidth right now — step down immediately!
         if self.preset == StreamQualityPreset::Auto && send_dur >= Duration::from_millis(28) {
-            if self.quality_tier < Self::MAX_TIER {
+            self.fec.on_sustained_overuse();
+            let emergency = send_dur >= Duration::from_millis(65);
+            if self.quality_tier < Self::MAX_TIER && self.can_downswitch_tier(now, emergency) {
                 let prev = self.quality_tier;
                 self.quality_tier = (self.quality_tier + 1).min(Self::MAX_TIER);
                 self.ceiling_tier = Some((prev.saturating_add(1), now));
@@ -3050,9 +3585,21 @@ impl VideoQosController {
 
     pub fn on_ack(&mut self, ack: VideoFrameAck, now: Instant) {
         self.peer_supports_ack = true;
+        if ack.has_udp_loss_hint() {
+            self.fec.on_packet_loss(false);
+        }
         if ack.requests_keyframe() {
-            self.force_keyframe = true;
+            self.fec.on_packet_loss(true);
             self.in_flight.clear();
+            let interval_ok = self
+                .last_pli_keyframe_at
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= Self::MIN_KEYFRAME_INTERVAL);
+            let est_bps = self.estimated_budget_bps();
+            if interval_ok && self.rtx_budget.can_admit_recovery(now, est_bps) {
+                self.last_pli_keyframe_at = Some(now);
+                self.pending_pli_recovery = true;
+                self.force_keyframe = true;
+            }
             return;
         }
         if let Some(rx_bps) = ack.reported_rx_bps() {
@@ -3104,18 +3651,24 @@ impl VideoQosController {
             && ack.jitter_ms <= 45;
 
         if congested {
+            self.fec.on_sustained_overuse();
             self.consecutive_good = 0;
             self.consecutive_bad = self.consecutive_bad.saturating_add(if severe_congestion { 2 } else { 1 });
             if self.consecutive_bad >= 3 && self.quality_tier < Self::MAX_TIER {
-                let prev_tier = self.quality_tier;
-                let step = if severe_congestion { 2 } else { 1 };
-                self.quality_tier = (self.quality_tier + step).min(Self::MAX_TIER);
-                // Remember equilibrium ceiling for 14s so we stop right below the bottleneck!
-                self.ceiling_tier = Some(((prev_tier + 1).min(Self::MAX_TIER), now));
                 self.consecutive_bad = 0;
-                self.force_keyframe = true;
+                if self.can_downswitch_tier(now, severe_congestion) {
+                    let prev_tier = self.quality_tier;
+                    let step = if severe_congestion { 2 } else { 1 };
+                    self.quality_tier = (self.quality_tier + step).min(Self::MAX_TIER);
+                    // Remember equilibrium ceiling for 14s so we stop right below the bottleneck!
+                    self.ceiling_tier = Some(((prev_tier + 1).min(Self::MAX_TIER), now));
+                    self.force_keyframe = true;
+                }
             }
         } else if healthy {
+            if !ack.has_udp_loss_hint() && !ack.has_fec_recovered() {
+                self.fec.on_clean_delivery();
+            }
             self.consecutive_bad = 0;
             self.consecutive_good = self.consecutive_good.saturating_add(1);
             let active_ceiling = self.ceiling_tier.and_then(|(ct, ts)| {
@@ -3846,6 +4399,136 @@ mod tests {
         assert!(
             rpc_elapsed < Duration::from_millis(400),
             "control RPC was head-of-line blocked by video rate limiter: took {rpc_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn video_qos_throttles_pli_storms_via_min_interval_and_rtx_budget_and_limits_downswitches() {
+        let mut qos = VideoQosController::new_for_link(true);
+        let t0 = Instant::now();
+        assert!(qos.take_force_keyframe());
+        assert_eq!(qos.fec_group_size(), 0, "clean link starts with 0% FEC overhead");
+
+        // First PLI keyframe request is admitted immediately AND activates 1/4 FEC
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 1,
+                flags: kuku_proto::VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
+                ..Default::default()
+            },
+            t0 + Duration::from_millis(100),
+        );
+        assert!(qos.take_force_keyframe());
+        assert_eq!(qos.fec_group_size(), 4);
+
+        // Back-to-back PLI within < 600ms is throttled (prevents IDR storm)
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 2,
+                flags: kuku_proto::VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
+                ..Default::default()
+            },
+            t0 + Duration::from_millis(300),
+        );
+        assert!(!qos.take_force_keyframe(), "PLI within 600ms cooldown must be throttled");
+
+        // Charge an oversized IDR burst into RtxBudgetLedger so debt exceeds burst limit
+        qos.record_sent_with_backpressure(2, 220 * 1024, Duration::ZERO, t0 + Duration::from_millis(320));
+        assert!(qos.snapshot_telemetry(false).rtx_debt_kb >= 100);
+
+        // Even after 600ms, while RTX debt exceeds burst cap, another PLI is deferred until debt drains
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 3,
+                flags: kuku_proto::VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
+                ..Default::default()
+            },
+            t0 + Duration::from_millis(750),
+        );
+        assert!(!qos.take_force_keyframe(), "oversized RTX debt must defer back-to-back IDR");
+        assert!(qos.rtx_budget.deferred_count() >= 1);
+
+        // After debt refills (~5 seconds), PLI is admitted cleanly again
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 4,
+                flags: kuku_proto::VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
+                ..Default::default()
+            },
+            t0 + Duration::from_secs(6),
+        );
+        assert!(qos.take_force_keyframe());
+
+        // Per-minute downswitch rate limiter caps mild backpressure downswitches to 4/min
+        let mut limiter_qos = VideoQosController::new();
+        let _ = limiter_qos.take_force_keyframe();
+        for step in 1..=5u32 {
+            limiter_qos.record_sent_with_backpressure(
+                step,
+                8192,
+                Duration::from_millis(35), // mild backpressure (< 65ms emergency threshold)
+                t0 + Duration::from_secs(10) + Duration::from_millis(u64::from(step) * 50),
+            );
+        }
+        assert_eq!(
+            limiter_qos.quality_tier(),
+            4,
+            "mild backpressure must stop at 4 downswitches/min without hitting tier 5"
+        );
+        // Emergency stall (>= 65ms) overrides rate limiter for immediate survival
+        limiter_qos.record_sent_with_backpressure(
+            6,
+            8192,
+            Duration::from_millis(80),
+            t0 + Duration::from_secs(11),
+        );
+        assert_eq!(limiter_qos.quality_tier(), 5);
+    }
+
+    #[test]
+    fn adaptive_frame_cadence_enters_still_mode_and_wakes_instantly_on_input() {
+        let t0 = Instant::now();
+        let mut cad = AdaptiveFrameCadence::new(t0);
+        assert!(!cad.is_still(t0 + Duration::from_millis(400)));
+        assert_eq!(cad.effective_fps(60, t0 + Duration::from_millis(400)), 60);
+
+        // After >= 900ms with zero motion & zero input, drops to 4 FPS still mode
+        let t_idle = t0 + Duration::from_millis(950);
+        assert!(cad.is_still(t_idle));
+        assert_eq!(cad.effective_fps(60, t_idle), 4);
+
+        // Incoming user input wakes cadence back to 60 FPS in 0ms
+        cad.on_input(t_idle);
+        assert!(!cad.is_still(t_idle));
+        assert_eq!(cad.effective_fps(60, t_idle), 60);
+    }
+
+    #[test]
+    fn compute_dirty_rect_rgb565_isolates_exact_bounding_box_and_detects_clean_frames() {
+        let width = 20u32;
+        let height = 12u32;
+        let prev = vec![0x42u8; (width * height * 2) as usize];
+        let mut cur = prev.clone();
+        let (clean_rect, clean_cnt) = compute_dirty_rect_rgb565(&prev, &cur, width, height);
+        assert!(clean_rect.is_empty());
+        assert_eq!(clean_cnt, 0);
+
+        // Mutate pixels at (x=5, y=3) and (x=17, y=9)
+        let idx_a = ((3 * width + 5) * 2) as usize;
+        let idx_b = ((9 * width + 17) * 2) as usize;
+        cur[idx_a] ^= 0xFF;
+        cur[idx_b + 1] ^= 0x7F;
+
+        let (rect, cnt) = compute_dirty_rect_rgb565(&prev, &cur, width, height);
+        assert_eq!(cnt, 2);
+        assert_eq!(
+            rect,
+            DirtyRect {
+                x: 5,
+                y: 3,
+                width: 13, // 5..=17
+                height: 7, // 3..=9
+            }
         );
     }
 }

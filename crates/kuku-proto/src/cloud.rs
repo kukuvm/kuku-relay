@@ -626,6 +626,10 @@ pub struct RelaySessionTicket {
     pub relay_node_id: Option<String>,
     #[serde(default)]
     pub official_verified: bool,
+    /// Top ranked standby Official Relay certificates returned by `KuKu Cloud` so clients can
+    /// warm secondary candidates and fail over in <200ms without an extra directory round-trip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub standby_candidates: Vec<OfficialRelayNodeCert>,
 }
 
 impl RelaySessionTicket {

@@ -11,6 +11,7 @@ pub mod cloud;
 pub mod discovery;
 pub mod e2ee;
 pub mod h264_vt;
+pub mod preflight;
 pub mod server;
 pub mod shortcut;
 pub mod udp_fast;
@@ -18,8 +19,8 @@ pub mod ws;
 
 pub use bridge::{RemotePhoneVmControl, SingleRemotePhoneLauncher, build_phone_shadow_vm_config};
 pub use client::{
-    DecodedRemoteFrame, EncodedH264Frame, KrpRemoteClient, LIVE_H264_PACKET_MAGIC,
-    LatestRemoteFrameStore,
+    ClientPipelineTelemetry, DecodedRemoteFrame, EncodedH264Frame, KrpRemoteClient,
+    LIVE_H264_PACKET_MAGIC, LatestRemoteFrameStore,
 };
 pub use cloud::{
     CloudClient, CloudMeshHandle, PersistedCloudSession, PrivateNodeAnnounceMeta,
@@ -39,6 +40,10 @@ pub use e2ee::{
     KrpE2eeHalfCipher, accept_client_e2ee_init, compute_pin_channel_binding,
     is_client_e2ee_init_frame, transcript_sas_code, verify_dynamic_token_channel_binding,
     verify_exact_pin_channel_binding,
+};
+pub use preflight::{
+    LocalNatKind, UdpPreflightReport, UdpPreflightState, classify_nat_from_observed_endpoints,
+    execute_udp_preflight, invalidate_udp_preflight_cache, probe_multi_edge_udp_and_nat,
 };
 pub use server::{
     RemoteHostBackend, compress_rgba_fast, connect_host_to_relay_ws,
