@@ -6,7 +6,7 @@
 //!
 //! ## Why a single shared folder
 //!
-//! MuMu-style tools drop shared files next to the user's other downloads so any guest file picker
+//! native tools drop shared files next to the user's other downloads so any guest file picker
 //! can reach them without scoped-storage gymnastics. `/sdcard/Download/KukuShare` is scoped-storage
 //! friendly on API 33+ (`Download/KukuShare` needs no `MANAGE_EXTERNAL_STORAGE`), unlike
 //! `/sdcard/Android/data/...` which is unreadable to third-party apps on API 30+.

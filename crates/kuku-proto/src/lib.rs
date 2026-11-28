@@ -15,18 +15,28 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use cloud::{
-    CLOUD_DEFAULT_HTTP_PORT, CLOUD_LEASE_TTL_MS, CloudLoginRequest, CloudLoginResponse,
-    CloudPolicyRefreshResponse, DeviceMeshLease, MeshDeviceRegistration, MeshNodeSummary,
-    OfficialRelayNodeCert, RELAY_DEFAULT_NODE_PORT, RelayNodeOwnership, RelaySessionRequest,
-    RelaySessionTicket, SelfHostedRelayNode, SignalEnvelope, TransportPathKind,
-    account_hint_for_user, hex_decode_vec, hex_encode, hmac_sha256_hex,
+    CLOUD_DEFAULT_HTTP_PORT, CLOUD_LEASE_TTL_MS, CloudChangePasswordRequest,
+    CloudDeleteAccountRequest, CloudLoginRequest, CloudLoginResponse,
+    CloudPolicyRefreshResponse, CloudQrConfirmRequest, CloudQrCreateRequest,
+    CloudQrCreateResponse, CloudQrStatusResponse, CloudRefreshRequest, CloudRegisterRequest,
+    CloudRemoteDeviceSignOutRequest, DEFAULT_OFFICIAL_CLOUD_URL, DeviceMeshLease,
+    DeviceTrustMode, MIN_SELF_HOSTED_ACCESS_KEY_LEN, MeshDeviceRegistration, MeshNodeSummary,
+    OfficialRelayNodeCert, RELAY_DEFAULT_NODE_PORT, RelayNodeOwnership, RelayNodeRttProbe,
+    RelaySessionRequest, RelaySessionTicket, SelfHostedPeerAnnounce, SelfHostedPeerSummary,
+    SelfHostedPeersResponse, SelfHostedRelayNode, SignalEnvelope, SignedRelayUpdateManifest,
+    TransportPathKind, account_hint_for_user, derive_peer_code, format_peer_code, hex_decode_vec,
+    hex_encode, hmac_sha256_hex, is_newer_semver, normalize_peer_code,
+    normalize_private_node_ws_url, parse_semver_triple, private_node_scope_id,
+    validate_self_hosted_access_key, ws_to_http_base,
 };
-pub use policy::EntitlementPolicy;
+pub use policy::{EntitlementPolicy, KUKU_APP_DISPLAY_VERSION};
 pub use url::{RemoteAppLaunchUri, is_safe_package_name, normalize_orientation, percent_decode, percent_encode};
 pub use wire::{
-    KrpInputPacket, NavActionCode, OP_CURSOR_SHAPE_SYNC, OP_INPUT_GAMEPAD, OP_INPUT_HID_KEY,
-    OP_INPUT_MULTITOUCH, OP_INPUT_NAV_ACTION, OP_INPUT_POINTER_MOUSE, OP_INPUT_TEXT_COMMIT,
-    OP_INPUT_WHEEL_SCROLL, OP_VIDEO_FRAME, VIDEO_HEADER_LEN, VideoFrameCodec, VideoFrameHeader,
+    CURSOR_SHAPE_LEN, CursorShapeKind, CursorShapeSync, KrpInputPacket, NavActionCode,
+    OP_CURSOR_SHAPE_SYNC, OP_INPUT_GAMEPAD, OP_INPUT_HID_KEY, OP_INPUT_MULTITOUCH,
+    OP_INPUT_NAV_ACTION, OP_INPUT_POINTER_MOUSE, OP_INPUT_TEXT_COMMIT, OP_INPUT_WHEEL_SCROLL,
+    OP_VIDEO_ACK, OP_VIDEO_FRAME, VIDEO_ACK_FLAG_REQUEST_KEYFRAME, VIDEO_ACK_LEN,
+    VIDEO_HEADER_LEN, VideoFrameAck, VideoFrameCodec, VideoFrameHeader,
 };
 
 pub const KRP_PROTOCOL_VERSION: u32 = 1;
@@ -226,6 +236,42 @@ impl TargetCapabilities {
             desktop: None,
         }
     }
+
+    /// Capabilities advertised by a Windows / macOS / Linux desktop controlled host running `KuKu Remote`.
+    /// Note: `KuKuVM` never acts as a macOS desktop host — desktop targets are hosted exclusively by `kuku-remote`.
+    pub fn for_desktop_host(kind: RemoteNodeKind, monitor_count: u8, max_hz: u32) -> Self {
+        Self {
+            node_kind: kind,
+            media: MediaCapabilities {
+                codecs: vec![
+                    VideoFrameCodec::H264AnnexB,
+                    VideoFrameCodec::ZlibRgb565,
+                    VideoFrameCodec::ZlibRgba,
+                    VideoFrameCodec::RawRgba,
+                ],
+                supports_yuv444: false,
+                supports_audio_capture: false,
+                max_refresh_rate: max_hz.clamp(30, 144),
+            },
+            input: InputCapabilities {
+                multitouch_slots: 0,
+                hid_keyboard: true,
+                gamepad: false,
+                relative_mouse: true,
+                cursor_shape_sync: true,
+            },
+            transfer: TransferCapabilities {
+                clipboard_sync: true,
+                chunked_file_transfer: true,
+            },
+            android: None,
+            desktop: Some(DesktopTargetCapabilities {
+                monitor_count: monitor_count.max(1),
+                supports_session_lock: true,
+                supports_uac_elevation: matches!(kind, RemoteNodeKind::WindowsDesktop),
+            }),
+        }
+    }
 }
 
 /// Summary of one controllable target exposed by a `KuKuVM` host or standalone `kuku-remote` phone agent.
@@ -255,6 +301,26 @@ pub struct RemoteAppEntry {
     pub icon_data_url: Option<String>,
 }
 
+/// File or directory entry returned by remote / local file browsers (`ListFiles`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteFileEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub modified_ms: u64,
+}
+
+/// Directory listing payload for dual-pane bidirectional file transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteFilesListing {
+    pub target_id: String,
+    pub current_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_path: Option<String>,
+    pub entries: Vec<RemoteFileEntry>,
+}
+
 /// LAN UDP beacon broadcast packet (`_kuku-remote._udp`, port `17588`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LanDiscoveryBeacon {
@@ -270,6 +336,21 @@ pub struct LanDiscoveryBeacon {
     pub account_id_hint: Option<String>,
 }
 
+/// Dynamic stream quality preset adjusted live over `ch-rpc` without tearing down the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamQualityPreset {
+    /// Adaptive closed-loop QoS (RustDesk-style RTT + in-flight congestion control).
+    #[default]
+    Auto,
+    /// Original / 1080p+ crisp text & desktop detail.
+    Ultra,
+    /// Balanced clarity & latency (up to 1080p / medium bitrate).
+    Balanced,
+    /// Lowest latency for 4G/weak Wi-Fi (720p fast).
+    Smooth,
+}
+
 /// `ch-rpc` request envelope sent from controller to host/agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
@@ -283,6 +364,10 @@ pub enum KrpRpcRequest {
         /// Caller's signed-in KuKu account `user_id` used for strict same-account enforcement.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account_user_id: Option<String>,
+        /// Transcript-bound `HMAC-SHA256(e2ee_transcript_id, pin_or_token)` proof for zero-knowledge
+        /// relay verification. Defeats both passive sniffing and active X25519 MITM by a rogue relay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin_channel_binding_hex: Option<String>,
     },
     ListTargets,
     StartTarget {
@@ -298,6 +383,11 @@ pub enum KrpRpcRequest {
     SubscribeStream {
         target_id: String,
         max_fps: u32,
+        /// Optional ordered list of codecs the controller's hardware/software decoder accepts
+        /// (e.g. `[H264AnnexB, ZlibRgb565, ZlibRgba, RawRgba]`). Empty maintains backward
+        /// compatibility with legacy clients.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        accepted_codecs: Vec<VideoFrameCodec>,
     },
     UnsubscribeStream,
     ListApps {
@@ -321,6 +411,10 @@ pub enum KrpRpcRequest {
         total_bytes: u64,
         sha256: String,
         auto_launch: bool,
+        #[serde(default)]
+        transfer_kind: Option<String>,
+        #[serde(default)]
+        dest_dir: Option<String>,
     },
     UploadPackageChunk {
         upload_id: String,
@@ -329,6 +423,32 @@ pub enum KrpRpcRequest {
     },
     UploadPackageCommit {
         upload_id: String,
+    },
+    ListFiles {
+        target_id: String,
+        #[serde(default)]
+        path: Option<String>,
+    },
+    CreateDir {
+        target_id: String,
+        path: String,
+    },
+    DeleteFile {
+        target_id: String,
+        path: String,
+    },
+    DownloadFileInit {
+        transfer_id: String,
+        target_id: String,
+        remote_path: String,
+    },
+    DownloadFileChunk {
+        transfer_id: String,
+        offset: u64,
+        length: u32,
+    },
+    DownloadFileClose {
+        transfer_id: String,
     },
     SetBlackoutKeepAwake {
         target_id: String,
@@ -341,6 +461,34 @@ pub enum KrpRpcRequest {
         target_id: String,
         text: String,
     },
+    CaptureThumbnail {
+        target_id: String,
+        #[serde(default)]
+        max_width: u32,
+    },
+    /// Dynamically tunes video quality, FPS, resolution ceiling, or bitrate mid-session.
+    SetStreamQuality {
+        target_id: String,
+        preset: StreamQualityPreset,
+        #[serde(default)]
+        max_fps: Option<u32>,
+        #[serde(default)]
+        max_height_px: Option<u32>,
+        #[serde(default)]
+        bitrate_kbps: Option<u32>,
+    },
+    /// Dispatches an OS-level shortcut combo (e.g. `alt_tab`, `win_d`, `task_manager`, `cmd_space`, `lock_screen`).
+    SendKeyCombo {
+        target_id: String,
+        combo: String,
+    },
+    /// Enables/disables proactive remote clipboard push (`KrpRpcMessage::ClipboardData`) during streaming.
+    SetAutoClipboard {
+        enabled: bool,
+    },
+    /// Mobile-only command allowing an authenticated phone/tablet controller on the same account
+    /// to remotely sign out a desktop computer's account (`Windows / macOS / Linux`).
+    SignOutHostAccount,
 }
 
 /// `ch-rpc` response / server-pushed event envelope.
@@ -392,6 +540,31 @@ pub enum KrpRpcMessage {
         target_id: String,
         text: String,
     },
+    ThumbnailFrame {
+        target_id: String,
+        width: u32,
+        height: u32,
+        png_base64: String,
+    },
+    FilesList {
+        target_id: String,
+        current_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_path: Option<String>,
+        entries: Vec<RemoteFileEntry>,
+    },
+    DownloadReady {
+        transfer_id: String,
+        file_name: String,
+        total_bytes: u64,
+        sha256: String,
+    },
+    DownloadChunk {
+        transfer_id: String,
+        offset: u64,
+        eof: bool,
+        data_base64: String,
+    },
     Error {
         code: String,
         message: String,
@@ -435,6 +608,35 @@ mod tests {
             y_or_dy: 42,
         };
         assert_eq!(KrpInputPacket::decode(&mouse.encode()).unwrap(), mouse);
+
+        let wheel = KrpInputPacket::WheelScroll {
+            line_units: false,
+            dx: -12.5,
+            dy: 48.0,
+        };
+        assert_eq!(KrpInputPacket::decode(&wheel.encode()).unwrap(), wheel);
+
+        let pad = KrpInputPacket::Gamepad {
+            buttons: 0x0000_0305,
+            lx: -16_000,
+            ly: 24_500,
+            rx: 8_192,
+            ry: -4_096,
+            lt: 32_000,
+            rt: 65_535,
+        };
+        assert_eq!(KrpInputPacket::decode(&pad.encode()).unwrap(), pad);
+
+        let cursor = CursorShapeSync {
+            shape: CursorShapeKind::Text,
+            visible: true,
+            hot_x: 4,
+            hot_y: 12,
+        };
+        let cur_raw = cursor.encode();
+        assert_eq!(cur_raw.len(), CURSOR_SHAPE_LEN);
+        assert_eq!(CursorShapeSync::decode(&cur_raw).unwrap(), cursor);
+        assert_eq!(cursor.shape.as_css_cursor(), "text");
     }
 
     #[test]
@@ -454,6 +656,17 @@ mod tests {
         let (decoded, body) = VideoFrameHeader::decode_packet(&raw).unwrap();
         assert_eq!(decoded, hdr);
         assert_eq!(body, b"hello");
+
+        let ack = VideoFrameAck {
+            acked_seq: 42,
+            flags: VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
+            render_delay_ms: 17,
+        };
+        let ack_raw = ack.encode();
+        assert_eq!(ack_raw.len(), VIDEO_ACK_LEN);
+        let ack_dec = VideoFrameAck::decode(&ack_raw).unwrap();
+        assert_eq!(ack_dec, ack);
+        assert!(ack_dec.requests_keyframe());
     }
 
     #[test]
@@ -634,5 +847,26 @@ mod tests {
         };
         let msg_json = serde_json::to_string(&clip_msg).unwrap();
         assert!(msg_json.contains("clipboard_data"));
+
+        let list_req = KrpRpcRequest::ListFiles {
+            target_id: "vm-1".into(),
+            path: Some("/sdcard/Download".into()),
+        };
+        let list_json = serde_json::to_string(&list_req).unwrap();
+        assert!(list_json.contains("list_files"));
+        let files_msg = KrpRpcMessage::FilesList {
+            target_id: "vm-1".into(),
+            current_path: "/sdcard/Download".into(),
+            parent_path: Some("/sdcard".into()),
+            entries: vec![RemoteFileEntry {
+                name: "demo.txt".into(),
+                path: "/sdcard/Download/demo.txt".into(),
+                is_dir: false,
+                size_bytes: 128,
+                modified_ms: 1_700_000_000_000,
+            }],
+        };
+        let files_json = serde_json::to_string(&files_msg).unwrap();
+        assert!(files_json.contains("files_list"));
     }
 }

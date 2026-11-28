@@ -4,28 +4,72 @@
 //! - When 0 remote clients subscribe to `target_id`, zero frames are compressed or cloned (`0%` overhead).
 //! - Chunked `.apk`/`.apks` uploads check `staging_dir/<sha256>.pkg` upfront for instant SHA-256 deduplication.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use kuku_apk::sha256_hex;
+use kuku_apk::sha256_file_hex;
 use kuku_proto::{
-    EntitlementPolicy, KRP_PROTOCOL_VERSION, KrpInputPacket, KrpRpcMessage, KrpRpcRequest,
-    RemoteAppEntry, RemoteTargetSummary, VideoFrameCodec, VideoFrameHeader,
+    CursorShapeSync, EntitlementPolicy, KRP_PROTOCOL_VERSION, KrpInputPacket, KrpRpcMessage,
+    KrpRpcRequest, OP_VIDEO_ACK, RemoteAppEntry, RemoteFileEntry, RemoteTargetSummary,
+    StreamQualityPreset, VideoFrameAck, VideoFrameCodec, VideoFrameHeader,
 };
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
+use crate::h264_vt::VideoToolboxH264Encoder;
 use crate::ws::{
-    WsFrame, accept_ws_upgrade, base64_decode, client_ws_connect, is_private_lan_ip,
-    try_pop_ws_frame, write_ws_frame,
+    WsFrame, WsStream, accept_ws_upgrade, base64_decode, client_ws_connect, is_private_lan_ip,
+    try_pop_ws_frame_stateful, write_ws_frame,
 };
+
+type PeerAuthFailureMap = Arc<Mutex<HashMap<IpAddr, (u8, Instant)>>>;
+
+fn is_peer_rate_limited(map: &PeerAuthFailureMap, ip: Option<IpAddr>) -> bool {
+    let Some(ip) = ip else {
+        return false;
+    };
+    let Ok(guard) = map.lock() else {
+        return false;
+    };
+    if let Some(&(count, started)) = guard.get(&ip) {
+        return count >= 8 && started.elapsed() < Duration::from_secs(300);
+    }
+    false
+}
+
+fn record_peer_auth_failure(map: &PeerAuthFailureMap, ip: Option<IpAddr>) {
+    let Some(ip) = ip else {
+        return;
+    };
+    let Ok(mut guard) = map.lock() else {
+        return;
+    };
+    if guard.len() > 1024 {
+        guard.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(300));
+    }
+    let entry = guard.entry(ip).or_insert((0, Instant::now()));
+    if entry.1.elapsed() >= Duration::from_secs(300) {
+        *entry = (1, Instant::now());
+    } else {
+        entry.0 = entry.0.saturating_add(1);
+    }
+}
+
+fn clear_peer_auth_failures(map: &PeerAuthFailureMap, ip: Option<IpAddr>) {
+    if let Some(ip) = ip {
+        if let Ok(mut guard) = map.lock() {
+            guard.remove(&ip);
+        }
+    }
+}
 
 /// Pluggable backend implemented by `KuKuVM` (wrapping `VmManager` + `AdbClient`) or by an
 /// Android/Desktop Agent without introducing platform-specific dependencies into `kuku-remote`.
@@ -60,6 +104,92 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
         package_path: &Path,
         auto_launch: bool,
     ) -> Result<(Option<String>, String), String>;
+    fn push_staged_file(
+        &self,
+        _target_id: &str,
+        staged_path: &Path,
+        original_name: &str,
+    ) -> Result<String, String> {
+        let clean_name = sanitize_agent_file_name(original_name);
+        let dest_dir = self.staging_dir().join("shared_files");
+        let _ = fs::create_dir_all(&dest_dir);
+        let dest = dest_dir.join(&clean_name);
+        fs::copy(staged_path, &dest).map_err(|e| format!("unable to stage file: {e}"))?;
+        Ok(dest.to_string_lossy().into_owned())
+    }
+    fn push_staged_file_to(
+        &self,
+        target_id: &str,
+        staged_path: &Path,
+        original_name: &str,
+        dest_dir: Option<&str>,
+    ) -> Result<String, String> {
+        let Some(raw_dir) = dest_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.push_staged_file(target_id, staged_path, original_name);
+        };
+        let root = self.staging_dir().join("shared_files");
+        let (fs_dir, display_dir, _) = resolve_sandbox_subpath(&root, Some(raw_dir))?;
+        fs::create_dir_all(&fs_dir).map_err(|e| format!("unable to create destination dir: {e}"))?;
+        let clean_name = sanitize_agent_file_name(original_name);
+        let dest = fs_dir.join(&clean_name);
+        fs::copy(staged_path, &dest).map_err(|e| format!("unable to stage file: {e}"))?;
+        let joined = if display_dir == "/" {
+            format!("/{clean_name}")
+        } else {
+            format!("{display_dir}/{clean_name}")
+        };
+        Ok(joined)
+    }
+    fn list_remote_files(
+        &self,
+        _target_id: &str,
+        path: Option<&str>,
+    ) -> Result<(String, Option<String>, Vec<RemoteFileEntry>), String> {
+        let root = self.staging_dir().join("shared_files");
+        let _ = fs::create_dir_all(&root);
+        let (fs_dir, display_dir, parent_dir) = resolve_sandbox_subpath(&root, path)?;
+        let entries = list_local_dir_entries(&fs_dir, &display_dir)?;
+        Ok((display_dir, parent_dir, entries))
+    }
+    fn create_remote_dir(&self, _target_id: &str, path: &str) -> Result<(), String> {
+        let root = self.staging_dir().join("shared_files");
+        let _ = fs::create_dir_all(&root);
+        let (fs_dir, display_dir, _) = resolve_sandbox_subpath(&root, Some(path))?;
+        if display_dir == "/" {
+            return Err("cannot recreate root directory".into());
+        }
+        fs::create_dir_all(&fs_dir).map_err(|e| format!("unable to create directory: {e}"))
+    }
+    fn delete_remote_file(&self, _target_id: &str, path: &str) -> Result<(), String> {
+        let root = self.staging_dir().join("shared_files");
+        let (fs_path, display_path, _) = resolve_sandbox_subpath(&root, Some(path))?;
+        if display_path == "/" {
+            return Err("cannot delete root directory".into());
+        }
+        let meta = fs::metadata(&fs_path).map_err(|e| format!("not found: {e}"))?;
+        if meta.is_dir() {
+            fs::remove_dir_all(&fs_path).map_err(|e| format!("unable to delete folder: {e}"))
+        } else {
+            fs::remove_file(&fs_path).map_err(|e| format!("unable to delete file: {e}"))
+        }
+    }
+    fn stage_remote_file_for_download(
+        &self,
+        _target_id: &str,
+        remote_path: &str,
+    ) -> Result<(PathBuf, String, bool), String> {
+        let root = self.staging_dir().join("shared_files");
+        let (fs_path, display_path, _) = resolve_sandbox_subpath(&root, Some(remote_path))?;
+        if display_path == "/" || !fs_path.is_file() {
+            return Err("target path is not a downloadable file".into());
+        }
+        let name = fs_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("download.bin")
+            .to_owned();
+        Ok((fs_path, name, false))
+    }
     fn set_blackout_keepawake(&self, _target_id: &str, _enabled: bool) -> Result<(), String> {
         Ok(())
     }
@@ -72,7 +202,188 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn latest_frame_seq(&self, target_id: &str) -> Option<u32>;
     /// Returns `(width, height, seq, rotation_deg, shared_rgba)` only when a new frame is due.
     fn latest_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)>;
+    /// Returns `true` when this backend runs its own hardware H.264 ring encoder (`latest_h264_frame`)
+    /// so `serve_krp_ws_stream` never interleaves a second software/RGBA `VTCompressionSession` stream!
+    fn has_native_h264_ring(&self, _target_id: &str) -> bool {
+        false
+    }
+    /// Optional pre-encoded hardware H.264 Annex-B source (e.g. Android `MediaCodec` Surface encoder).
+    /// Returns `(width, height, seq, rotation_deg, is_keyframe, annex_b_bytes)` strictly after `after_seq`.
+    fn latest_h264_frame(
+        &self,
+        _target_id: &str,
+        _after_seq: u32,
+    ) -> Option<(u32, u32, u32, u16, bool, Arc<Vec<u8>>)> {
+        None
+    }
+    /// Notifies a pre-encoded H.264 host backend (e.g. Android `MediaCodec`) to emit an immediate IDR.
+    fn request_h264_keyframe(&self, _target_id: &str) {}
+    /// Updates target average bitrate (bps) on a pre-encoded H.264 host backend (`VideoQosController`).
+    fn set_h264_bitrate(&self, _target_id: &str, _bitrate_bps: u32) {}
+    /// Updates target capture/encode frame rate (fps) on a pre-encoded H.264 host backend (`SCStream`).
+    fn set_h264_fps(&self, _target_id: &str, _fps: u32) {}
+    /// Hints to dual-mode backends (e.g. Android `MediaProjection`) whether the subscriber accepts H.264.
+    fn set_preferred_stream_h264(&self, _target_id: &str, _prefer_h264: bool) {}
+    /// Optional real-time desktop cursor shape for `OP_CURSOR_SHAPE_SYNC` (`0x08`).
+    fn latest_cursor_shape(&self, _target_id: &str) -> Option<CursorShapeSync> {
+        None
+    }
+    /// Dispatches OS-level shortcut combos (`alt_tab`, `win_d`, `task_manager`, `cmd_space`, `lock_screen`, etc.).
+    fn send_key_combo(&self, _target_id: &str, _combo: &str) -> Result<String, String> {
+        Err("key_combo_unsupported".into())
+    }
+    /// Context-aware security gate (`安全第一`):
+    /// - Self-hosted nodes (`is_self_hosted == true`) MUST ALWAYS verify via security code,
+    ///   5-minute rotating token, or manual approval.
+    /// - Same-account Official Cloud / LAN may skip unless the user enabled same-account verification.
+    /// - Unbound LAN connections MUST ALWAYS verify.
+    fn requires_verification_for(
+        &self,
+        client_account_uid: Option<&str>,
+        is_self_hosted: bool,
+        is_lan: bool,
+    ) -> bool {
+        if is_self_hosted {
+            return true;
+        }
+        if let Some(host_uid) = self.bound_account_user_id() {
+            if host_uid.starts_with("private:") {
+                return true;
+            }
+            if client_account_uid == Some(host_uid.as_str()) {
+                return self.requires_pin();
+            }
+        }
+        if is_lan {
+            return self.bound_account_user_id().is_none() || self.requires_pin();
+        }
+        self.requires_pin()
+    }
+    /// Verifies either the user's static Security Code (`安全码`) or the 5-minute rotating dynamic token (`安全令牌`).
+    fn verify_pin_or_token(&self, credential: Option<&str>) -> bool {
+        self.verify_pin(credential)
+    }
+    /// Verifies an E2EE transcript-bound HMAC proof (`HMAC-SHA256(transcript_id, secret)`) without
+    /// ever transmitting the raw Security Code or 5-minute token across a relay server.
+    fn verify_pin_channel_bound(&self, transcript_id: &[u8; 32], proof: &str) -> Option<bool> {
+        let _ = (transcript_id, proof);
+        None
+    }
+    /// Whether incoming connections without a pre-entered code/token can wait for manual host user approval.
+    fn allows_manual_approval(&self) -> bool {
+        false
+    }
+    /// Enqueues a 30-second manual host approval prompt and returns a receiver resolving to `true` if accepted.
+    fn enqueue_manual_approval(
+        &self,
+        _client_name: &str,
+        _client_platform: &str,
+        _peer_desc: &str,
+        _is_self_hosted: bool,
+    ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
+        None
+    }
+    /// Allows an authenticated mobile controller (`android` / `ios`) to remotely sign out a desktop host's account.
+    fn sign_out_host_account(&self, _caller_platform: &str) -> Result<(), String> {
+        Err("remote_signout_unsupported".into())
+    }
     fn dispatch_input(&self, target_id: &str, packet: KrpInputPacket) -> Result<(), String>;
+}
+
+fn sanitize_agent_file_name(original_name: &str) -> String {
+    let raw = Path::new(original_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("shared-file.bin");
+    let clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') || c.is_alphanumeric() {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = clean.trim().trim_matches('.');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "shared-file.bin".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn resolve_sandbox_subpath(
+    root: &Path,
+    raw: Option<&str>,
+) -> Result<(PathBuf, String, Option<String>), String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(p) = raw {
+        for seg in p.split(['/', '\\']) {
+            let s = seg.trim();
+            if s.is_empty() || s == "." {
+                continue;
+            }
+            if s == ".." {
+                return Err("path traversal is not allowed".into());
+            }
+            parts.push(s.to_owned());
+        }
+    }
+    let mut fs_path = root.to_path_buf();
+    for seg in &parts {
+        fs_path.push(seg);
+    }
+    let display = if parts.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", parts.join("/"))
+    };
+    let parent = if parts.is_empty() {
+        None
+    } else if parts.len() == 1 {
+        Some("/".to_owned())
+    } else {
+        Some(format!("/{}", parts[..parts.len() - 1].join("/")))
+    };
+    Ok((fs_path, display, parent))
+}
+
+fn list_local_dir_entries(fs_dir: &Path, display_dir: &str) -> Result<Vec<RemoteFileEntry>, String> {
+    let rd = fs::read_dir(fs_dir).map_err(|e| format!("unable to read directory: {e}"))?;
+    let mut entries = Vec::new();
+    for item in rd.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        let Ok(meta) = item.metadata() else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        let size_bytes = if is_dir { 0 } else { meta.len() };
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let path = if display_dir == "/" {
+            format!("/{name}")
+        } else {
+            format!("{display_dir}/{name}")
+        };
+        entries.push(RemoteFileEntry {
+            name,
+            path,
+            is_dir,
+            size_bytes,
+            modified_ms,
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(entries)
 }
 
 struct InFlightUpload {
@@ -82,9 +393,17 @@ struct InFlightUpload {
     total_bytes: u64,
     received_bytes: u64,
     auto_launch: bool,
+    transfer_kind: String,
+    dest_dir: Option<String>,
     temp_path: PathBuf,
     final_path: PathBuf,
     dedup_ready: bool,
+}
+
+struct InFlightDownload {
+    file_path: PathBuf,
+    total_bytes: u64,
+    delete_on_close: bool,
 }
 
 /// Spawns the KRP v1 TCP/WebSocket server on `bind_addr` (e.g. `"0.0.0.0:17582"` or `"127.0.0.1:0"`)
@@ -104,6 +423,8 @@ pub fn spawn_krp_host_server(
         .set_nonblocking(true)
         .map_err(|err| format!("set_nonblocking error: {err}"))?;
 
+    let auth_failures: PeerAuthFailureMap = Arc::new(Mutex::new(HashMap::new()));
+
     crate::spawn_detached("kuku-krp-server", async move {
         let Ok(listener) = TcpListener::from_std(std_listener) else {
             return;
@@ -118,9 +439,12 @@ pub fn spawn_krp_host_server(
                 res = listener.accept() => {
                     if let Ok((stream, peer_addr)) = res {
                         let backend_clone = Arc::clone(&backend);
-                        let is_lan = peer_addr.ip().is_loopback() || is_private_lan_ip(&peer_addr.ip());
+                        let conn_shutdown = shutdown_rx.clone();
+                        let ip = peer_addr.ip();
+                        let is_lan = ip.is_loopback() || is_private_lan_ip(&ip);
+                        let fail_map = Arc::clone(&auth_failures);
                         tokio::spawn(async move {
-                            let _ = handle_krp_connection(stream, backend_clone, is_lan).await;
+                            let _ = handle_krp_connection(stream, backend_clone, is_lan, Some(ip), fail_map, conn_shutdown).await;
                         });
                     }
                 }
@@ -135,9 +459,25 @@ async fn handle_krp_connection(
     stream: TcpStream,
     backend: Arc<dyn RemoteHostBackend>,
     is_lan: bool,
+    peer_ip: Option<IpAddr>,
+    auth_failures: PeerAuthFailureMap,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
+    let _ = crate::ws::configure_low_latency_tcp(&stream);
     let (_path, raw_stream) = accept_ws_upgrade(stream).await?;
-    serve_krp_ws_stream(raw_stream, Vec::with_capacity(16 * 1024), false, backend, is_lan, None).await
+    serve_krp_ws_stream(
+        WsStream::Plain(raw_stream),
+        Vec::with_capacity(16 * 1024),
+        false,
+        backend,
+        is_lan,
+        peer_ip,
+        auth_failures,
+        None,
+        Some(shutdown_rx),
+        None,
+    )
+    .await
 }
 
 /// Dials an outbound KRP host session over a `KuKu Cloud` relay tunnel (`docs/08` §5.1 Tier 2).
@@ -147,32 +487,119 @@ pub async fn connect_host_to_relay_ws(
     backend: Arc<dyn RemoteHostBackend>,
     policy_override: Option<EntitlementPolicy>,
 ) -> Result<(), String> {
+    connect_host_to_relay_ws_with_paired_notify(relay_ws_url, backend, policy_override, None).await
+}
+
+/// Same as [`connect_host_to_relay_ws`], firing `on_paired` the instant a controller pairs and sends
+/// its first frame so standby host workers can pre-arm the next relay slot with zero blind gap.
+pub async fn connect_host_to_relay_ws_with_paired_notify(
+    relay_ws_url: &str,
+    backend: Arc<dyn RemoteHostBackend>,
+    policy_override: Option<EntitlementPolicy>,
+    on_paired: Option<tokio::sync::oneshot::Sender<()>>,
+) -> Result<(), String> {
     let (stream, leftover) = client_ws_connect(relay_ws_url, "/")
         .await
         .map_err(|e| format!("failed to dial relay tunnel: {e}"))?;
-    serve_krp_ws_stream(stream, leftover, true, backend, false, policy_override)
-        .await
-        .map_err(|e| format!("relay KRP session ended: {e}"))
+    serve_krp_ws_stream(
+        stream,
+        leftover,
+        true,
+        backend,
+        false,
+        None,
+        Arc::new(Mutex::new(HashMap::new())),
+        policy_override,
+        None,
+        on_paired,
+    )
+    .await
+    .map_err(|e| format!("relay KRP session ended: {e}"))
 }
 
+enum ServerCtrlOutbound {
+    EnableE2ee {
+        handshake_reply: [u8; crate::e2ee::E2EE_HANDSHAKE_LEN],
+        tx_cipher: crate::e2ee::KrpE2eeHalfCipher,
+    },
+    Text(String),
+    Binary(Vec<u8>),
+    Pong(Vec<u8>),
+    Close,
+}
+
+struct ServerVideoOutbound {
+    payload: Vec<u8>,
+    seq: u32,
+}
+
+enum EncodeJobResult {
+    Skipped {
+        encoder: Option<VideoToolboxH264Encoder>,
+        next_prev: Option<(u32, u32, Vec<u8>)>,
+        restore_force_kf: bool,
+    },
+    H264 {
+        seq: u32,
+        rot: u16,
+        res: Result<(Vec<u8>, bool, u32, u32), String>,
+        encoder: Option<VideoToolboxH264Encoder>,
+    },
+    WanRgb565 {
+        seq: u32,
+        encoded: Vec<u8>,
+        next_prev: Option<(u32, u32, Vec<u8>)>,
+        unchanged: bool,
+    },
+    LanZlib {
+        seq: u32,
+        encoded: Vec<u8>,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn serve_krp_ws_stream(
-    raw_stream: TcpStream,
+    raw_stream: WsStream,
     mut rx_buf: Vec<u8>,
     mask_outbound: bool,
     backend: Arc<dyn RemoteHostBackend>,
     is_lan: bool,
+    peer_ip: Option<IpAddr>,
+    auth_failures: PeerAuthFailureMap,
     policy_override: Option<EntitlementPolicy>,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+    mut on_paired: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> std::io::Result<()> {
-    let (mut reader, mut writer) = raw_stream.into_split();
-    let mut chunk = [0u8; 8192];
+    let (mut reader, mut writer) = tokio::io::split(raw_stream);
+    let mut chunk = [0u8; 32 * 1024];
+    let mut rx_frag: Option<(u8, Vec<u8>)> = None;
 
-    let host_bound_uid = backend.bound_account_user_id();
-    let mut authenticated = host_bound_uid.is_none() && !backend.requires_pin();
+    let is_loopback = peer_ip.is_some_and(|ip| ip.is_loopback());
+    let is_self_hosted_relay = mask_outbound && policy_override.is_none();
+    let require_e2ee = mask_outbound;
+    let mut rx_cipher: Option<crate::e2ee::KrpE2eeHalfCipher> = None;
+    let mut e2ee_transcript_id: Option<[u8; 32]> = None;
+    let mut authenticated = false;
+    let mut authenticated_client_platform = String::new();
+    let mut failed_auth_attempts: u8 = 0;
     let mut subscribed_target: Option<String> = None;
-    let mut frame_interval = Duration::from_millis(16);
+    let mut client_accepts_h264 = false;
+    let mut target_stream_fps: u32 = 60;
+    let mut frame_interval = Duration::from_millis(11);
+    let mut next_frame_at = tokio::time::Instant::now();
     let mut last_sent_seq: u32 = 0;
+    let mut prev_rgb565: Option<(u32, u32, Vec<u8>)> = None;
+    let mut h264_encoder: Option<VideoToolboxH264Encoder> = None;
+    let mut h264_failed = false;
+    let mut qos = VideoQosController::new();
+    let mut last_sent_cursor: Option<CursorShapeSync> = None;
+    let mut auto_clipboard_enabled = false;
+    let last_pushed_clipboard = Arc::new(Mutex::new(String::new()));
+    let mut last_clipboard_poll = Instant::now();
     let mut uploads: HashMap<String, InFlightUpload> = HashMap::new();
-    let mut relay_limiter = if mask_outbound && !is_lan {
+    let mut downloads: HashMap<String, InFlightDownload> = HashMap::new();
+    let (async_rpc_tx, mut async_rpc_rx) = mpsc::unbounded_channel::<(Option<u64>, Vec<KrpRpcMessage>)>();
+    let relay_limiter = if mask_outbound && !is_lan {
         policy_override
             .as_ref()
             .filter(|p| p.relay_rate_limit_kbps > 0)
@@ -181,20 +608,251 @@ async fn serve_krp_ws_stream(
         None
     };
 
-    loop {
-        while let Some(frame) = try_pop_ws_frame(&mut rx_buf)? {
-            match frame {
-                WsFrame::Close => {
+    // Priority two-lane outbound writer task:
+    // - Control lane (`ctrl_tx`): RPC replies, Pongs, Cursor shape sync, Close — ALWAYS flushed
+    //   immediately and NEVER stalled by `relay_limiter` or video encode latency.
+    // - Video lane (`video_tx`, bounded cap 2): Rate-limited cleanly under WAN congestion without
+    //   head-of-line blocking incoming mouse/touch/keyboard input or ACKs on the reader loop.
+    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ServerCtrlOutbound>();
+    let (video_tx, mut video_rx) = mpsc::channel::<ServerVideoOutbound>(8);
+    let (video_sent_tx, mut video_sent_rx) = mpsc::unbounded_channel::<(u32, Duration)>();
+    let writer_handle = tokio::spawn(async move {
+        let mut limiter = relay_limiter;
+        let mut active_tx_cipher: Option<crate::e2ee::KrpE2eeHalfCipher> = None;
+        let mut pending_video: Option<ServerVideoOutbound> = None;
+        let mut video_ready_at = tokio::time::Instant::now();
+        loop {
+            enum WriterAction {
+                Ctrl(ServerCtrlOutbound),
+                WritePendingVideo,
+                IncomingVideo(ServerVideoOutbound),
+                Exit,
+            }
+            let action = tokio::select! {
+                biased;
+                ctrl = ctrl_rx.recv() => match ctrl {
+                    Some(c) => WriterAction::Ctrl(c),
+                    None => WriterAction::Exit,
+                },
+                _ = tokio::time::sleep_until(video_ready_at), if pending_video.is_some() => {
+                    WriterAction::WritePendingVideo
+                },
+                vid = video_rx.recv(), if pending_video.is_none() => match vid {
+                    Some(v) => WriterAction::IncomingVideo(v),
+                    None => WriterAction::Exit,
+                },
+            };
+            match action {
+                WriterAction::Ctrl(ServerCtrlOutbound::EnableE2ee {
+                    handshake_reply,
+                    tx_cipher,
+                }) => {
+                    if write_ws_frame(&mut writer, 0x2, &handshake_reply, mask_outbound)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    active_tx_cipher = Some(tx_cipher);
+                }
+                WriterAction::Ctrl(ServerCtrlOutbound::Close) => {
                     let _ = write_ws_frame(&mut writer, 0x8, &[], mask_outbound).await;
-                    return Ok(());
+                    break;
+                }
+                WriterAction::Ctrl(ServerCtrlOutbound::Text(json)) => {
+                    let send_res = if let Some(ref mut cipher) = active_tx_cipher {
+                        match cipher.seal(crate::e2ee::E2EE_INNER_TEXT, json.as_bytes()) {
+                            Ok(sealed) => write_ws_frame(&mut writer, 0x2, &sealed, mask_outbound).await,
+                            Err(_) => break,
+                        }
+                    } else {
+                        write_ws_frame(&mut writer, 0x1, json.as_bytes(), mask_outbound).await
+                    };
+                    if send_res.is_err() {
+                        break;
+                    }
+                }
+                WriterAction::Ctrl(ServerCtrlOutbound::Binary(bin)) => {
+                    let send_res = if let Some(ref mut cipher) = active_tx_cipher {
+                        match cipher.seal(crate::e2ee::E2EE_INNER_BINARY, &bin) {
+                            Ok(sealed) => write_ws_frame(&mut writer, 0x2, &sealed, mask_outbound).await,
+                            Err(_) => break,
+                        }
+                    } else {
+                        write_ws_frame(&mut writer, 0x2, &bin, mask_outbound).await
+                    };
+                    if send_res.is_err() {
+                        break;
+                    }
+                }
+                WriterAction::Ctrl(ServerCtrlOutbound::Pong(p)) => {
+                    if write_ws_frame(&mut writer, 0xA, &p, mask_outbound)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                WriterAction::IncomingVideo(v) => {
+                    if let Some(ref mut lim) = limiter {
+                        let delay = lim.consume(v.payload.len());
+                        if !delay.is_zero() {
+                            video_ready_at = tokio::time::Instant::now() + delay;
+                            pending_video = Some(v);
+                            continue;
+                        }
+                    }
+                    let t_send = Instant::now();
+                    let send_res = if let Some(ref mut cipher) = active_tx_cipher {
+                        match cipher.seal(crate::e2ee::E2EE_INNER_BINARY, &v.payload) {
+                            Ok(sealed) => write_ws_frame(&mut writer, 0x2, &sealed, mask_outbound).await,
+                            Err(_) => break,
+                        }
+                    } else {
+                        write_ws_frame(&mut writer, 0x2, &v.payload, mask_outbound).await
+                    };
+                    if send_res.is_err() {
+                        break;
+                    }
+                    let _ = video_sent_tx.send((v.seq, t_send.elapsed()));
+                }
+                WriterAction::WritePendingVideo => {
+                    if let Some(v) = pending_video.take() {
+                        let t_send = Instant::now();
+                        let send_res = if let Some(ref mut cipher) = active_tx_cipher {
+                            match cipher.seal(crate::e2ee::E2EE_INNER_BINARY, &v.payload) {
+                                Ok(sealed) => write_ws_frame(&mut writer, 0x2, &sealed, mask_outbound).await,
+                                Err(_) => break,
+                            }
+                        } else {
+                            write_ws_frame(&mut writer, 0x2, &v.payload, mask_outbound).await
+                        };
+                        if send_res.is_err() {
+                            break;
+                        }
+                        let _ = video_sent_tx.send((v.seq, t_send.elapsed()));
+                    }
+                }
+                WriterAction::Exit => break,
+            }
+        }
+    });
+
+    let mut encode_task: Option<tokio::task::JoinHandle<EncodeJobResult>> = None;
+
+    macro_rules! send_ctrl {
+        ($item:expr) => {{
+            if ctrl_tx.send($item).is_err() {
+                break;
+            }
+        }};
+    }
+
+    loop {
+        if writer_handle.is_finished() {
+            break;
+        }
+        if let Some(ref rx) = shutdown_rx {
+            if *rx.borrow() {
+                let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
+                break;
+            }
+        }
+        while let Ok((sent_seq, _send_dur)) = video_sent_rx.try_recv() {
+            qos.record_sent(sent_seq, Instant::now());
+        }
+        while let Ok((req_id, replies)) = async_rpc_rx.try_recv() {
+            for msg in replies {
+                if let Ok(json) = serialize_rpc_reply(&msg, req_id) {
+                    if ctrl_tx.send(ServerCtrlOutbound::Text(json)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut should_close = false;
+        while let Some(raw_frame) = try_pop_ws_frame_stateful(&mut rx_buf, &mut rx_frag)? {
+            let frame = match raw_frame {
+                WsFrame::Close => {
+                    let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
+                    should_close = true;
+                    break;
                 }
                 WsFrame::Ping(p) => {
-                    write_ws_frame(&mut writer, 0xA, &p, mask_outbound).await?;
+                    send_ctrl!(ServerCtrlOutbound::Pong(p));
+                    continue;
                 }
-                WsFrame::Pong(_) => {}
+                WsFrame::Pong(_) => continue,
+                WsFrame::Binary(bin)
+                    if rx_cipher.is_none()
+                        && !authenticated
+                        && crate::e2ee::is_client_e2ee_init_frame(&bin) =>
+                {
+                    match crate::e2ee::accept_client_e2ee_init(&bin) {
+                        Ok((reply, host_rx, host_tx, tid)) => {
+                            rx_cipher = Some(host_rx);
+                            e2ee_transcript_id = Some(tid);
+                            send_ctrl!(ServerCtrlOutbound::EnableE2ee {
+                                handshake_reply: reply,
+                                tx_cipher: host_tx,
+                            });
+                            continue;
+                        }
+                        Err(_) => {
+                            let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
+                            should_close = true;
+                            break;
+                        }
+                    }
+                }
+                other => {
+                    if let Some(ref mut cipher) = rx_cipher {
+                        let WsFrame::Binary(sealed) = other else {
+                            // Block any unencrypted frame injection once E2EE is established!
+                            let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
+                            should_close = true;
+                            break;
+                        };
+                        let Ok((inner_op, plain)) = cipher.open(&sealed) else {
+                            let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
+                            should_close = true;
+                            break;
+                        };
+                        match inner_op {
+                            crate::e2ee::E2EE_INNER_TEXT => match String::from_utf8(plain) {
+                                Ok(s) => WsFrame::Text(s),
+                                Err(_) => {
+                                    let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
+                                    should_close = true;
+                                    break;
+                                }
+                            },
+                            crate::e2ee::E2EE_INNER_BINARY => WsFrame::Binary(plain),
+                            _ => {
+                                let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
+                                should_close = true;
+                                break;
+                            }
+                        }
+                    } else if require_e2ee {
+                        // Strictly block plaintext downgrade on ALL relay sessions!
+                        let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
+                        should_close = true;
+                        break;
+                    } else {
+                        other
+                    }
+                }
+            };
+            match frame {
+                WsFrame::Close | WsFrame::Ping(_) | WsFrame::Pong(_) => {}
                 WsFrame::Binary(bin) => {
                     if authenticated {
-                        if let Some(ref tid) = subscribed_target {
+                        if bin.first() == Some(&OP_VIDEO_ACK) {
+                            if let Ok(ack) = VideoFrameAck::decode(&bin) {
+                                qos.on_ack(ack, Instant::now());
+                            }
+                        } else if let Some(ref tid) = subscribed_target {
                             if let Ok(pkt) = KrpInputPacket::decode(&bin) {
                                 let _ = backend.dispatch_input(tid, pkt);
                             }
@@ -202,33 +860,186 @@ async fn serve_krp_ws_stream(
                     }
                 }
                 WsFrame::Text(txt) => {
-                    let resp_list = handle_rpc_text(
+                    let req_id = serde_json::from_str::<serde_json::Value>(&txt)
+                        .ok()
+                        .and_then(|v| v.get("req_id").and_then(|n| n.as_u64()));
+                    let prev_sub = subscribed_target.clone();
+                    let prev_h264 = client_accepts_h264;
+                    let (resp_list, fatal_auth) = handle_rpc_text(
                         &txt,
+                        req_id,
                         &backend,
                         is_lan,
+                        is_self_hosted_relay,
+                        e2ee_transcript_id.as_ref(),
+                        peer_ip,
+                        &auth_failures,
                         policy_override.as_ref(),
                         &mut authenticated,
+                        &mut authenticated_client_platform,
+                        &mut failed_auth_attempts,
                         &mut subscribed_target,
+                        &mut client_accepts_h264,
+                        &mut target_stream_fps,
                         &mut frame_interval,
                         &mut last_sent_seq,
+                        &mut qos,
+                        &mut auto_clipboard_enabled,
+                        &last_pushed_clipboard,
                         &mut uploads,
+                        &mut downloads,
+                        &async_rpc_tx,
                     )
                     .await;
-                    for msg in resp_list {
-                        if let Ok(json) = serde_json::to_string(&msg) {
-                            write_ws_frame(&mut writer, 0x1, json.as_bytes(), mask_outbound).await?;
+                    if subscribed_target != prev_sub || client_accepts_h264 != prev_h264 {
+                        if let Some(h) = encode_task.take() {
+                            h.abort();
                         }
+                        prev_rgb565 = None;
+                        h264_encoder = None;
+                        h264_failed = false;
+                        last_sent_cursor = None;
+                        next_frame_at = tokio::time::Instant::now();
+                        qos.reset();
+                        if let Some(ref tid) = subscribed_target {
+                            backend.set_preferred_stream_h264(tid, client_accepts_h264);
+                            if client_accepts_h264 {
+                                backend.request_h264_keyframe(tid);
+                            }
+                        }
+                    }
+                    for msg in resp_list {
+                        if let Ok(json) = serialize_rpc_reply(&msg, req_id) {
+                            send_ctrl!(ServerCtrlOutbound::Text(json));
+                        }
+                    }
+                    if fatal_auth {
+                        let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
+                        should_close = true;
+                        break;
                     }
                 }
             }
         }
+        if should_close {
+            break;
+        }
 
         if authenticated {
             if let Some(ref tid) = subscribed_target {
-                if let Some(seq) = backend.latest_frame_seq(tid) {
-                    if seq != last_sent_seq {
-                        if let Some((w, h, s, rot, rgba)) = backend.latest_rgba_frame(tid) {
-                            let max_h = if !is_lan {
+                if let Some(cur_shape) = backend.latest_cursor_shape(tid) {
+                    if last_sent_cursor != Some(cur_shape) {
+                        let pkt = cur_shape.encode().to_vec();
+                        send_ctrl!(ServerCtrlOutbound::Binary(pkt));
+                        last_sent_cursor = Some(cur_shape);
+                    }
+                }
+                if auto_clipboard_enabled && last_clipboard_poll.elapsed() >= Duration::from_millis(1200) {
+                    last_clipboard_poll = Instant::now();
+                    let b = Arc::clone(&backend);
+                    let tid_clone = tid.clone();
+                    let clip_cache = Arc::clone(&last_pushed_clipboard);
+                    let tx = async_rpc_tx.clone();
+                    tokio::spawn(async move {
+                        if let Ok(Ok(text)) = tokio::task::spawn_blocking(move || b.get_clipboard(&tid_clone)).await {
+                            if !text.is_empty() && text.len() <= 256 * 1024 {
+                                let should_push = clip_cache
+                                    .lock()
+                                    .map(|mut g| {
+                                        if *g != text {
+                                            *g = text.clone();
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    })
+                                    .unwrap_or(false);
+                                if should_push {
+                                    let _ = tx.send((
+                                        None,
+                                        vec![KrpRpcMessage::ClipboardData {
+                                            target_id: String::new(),
+                                            text,
+                                        }],
+                                    ));
+                                }
+                            }
+                        }
+                    });
+                }
+                let now = tokio::time::Instant::now();
+                let wall_now = Instant::now();
+                let is_lan_direct = !mask_outbound && is_lan;
+                let force_kf_pending = qos.has_pending_keyframe_request();
+                let will_encode_h264 = client_accepts_h264
+                    && (!h264_failed || cfg!(target_os = "macos"));
+                qos.set_h264_mode(will_encode_h264);
+
+                // Fast path: pre-encoded hardware H.264 (`ScreenCaptureKit` / `KuKuVM IOSurface` + `VideoToolbox` / `MediaCodec`)
+                // is ALREADY hardware-paced at `target_stream_fps`. Never gate it behind a second software
+                // timer (`next_frame_at`), and when `has_native_h264_ring` is true, NEVER fall through to
+                // `latest_rgba_frame` (which would collide two independent H.264 SPS/PPS/seq streams!).
+                let native_h264_ring = client_accepts_h264 && backend.has_native_h264_ring(tid);
+                let mut sent_preencoded_h264 = false;
+                if client_accepts_h264 && encode_task.is_none() {
+                    let target_bps = qos.target_h264_bitrate_bps(mask_outbound, is_lan);
+                    backend.set_h264_bitrate(tid, target_bps);
+                    if force_kf_pending {
+                        backend.request_h264_keyframe(tid);
+                    }
+                    for _ in 0..6 {
+                        if video_tx.capacity() == 0 || !qos.can_send(Instant::now(), is_lan_direct) {
+                            break;
+                        }
+                        let Some((ew, eh, s, rot, is_key, annex_b)) =
+                            backend.latest_h264_frame(tid, last_sent_seq)
+                        else {
+                            break;
+                        };
+                        if annex_b.is_empty() {
+                            break;
+                        }
+                        if is_key {
+                            let _ = qos.take_force_keyframe();
+                        }
+                        let hdr = VideoFrameHeader {
+                            codec: VideoFrameCodec::H264AnnexB,
+                            keyframe: is_key,
+                            yuv444: false,
+                            source_id: 0,
+                            rotation_deg: rot,
+                            width: ew,
+                            height: eh,
+                            seq: s,
+                            payload_len: annex_b.len() as u32,
+                        };
+                        let encoded = hdr.encode_with_payload(&annex_b);
+                        if video_tx
+                            .try_send(ServerVideoOutbound {
+                                payload: encoded,
+                                seq: s,
+                            })
+                            .is_ok()
+                        {
+                            last_sent_seq = s;
+                            sent_preencoded_h264 = true;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+                if !native_h264_ring
+                    && !sent_preencoded_h264
+                    && encode_task.is_none()
+                    && video_tx.capacity() > 0
+                    && (last_sent_seq == 0 || force_kf_pending || now >= next_frame_at)
+                    && qos.can_send(wall_now, is_lan_direct)
+                {
+                    if let Some(seq) = backend.latest_frame_seq(tid) {
+                        if seq != last_sent_seq || force_kf_pending {
+                            next_frame_at = (next_frame_at + frame_interval).max(now);
+                            let base_max_h = if !is_lan {
                                 policy_override
                                     .as_ref()
                                     .map(|p| p.max_wan_height_px)
@@ -236,31 +1047,143 @@ async fn serve_krp_ws_stream(
                             } else {
                                 0
                             };
-                            let encoded = tokio::task::spawn_blocking(move || {
-                                encode_video_frame_packet(&rgba, w, h, s, rot, max_h)
-                            })
-                            .await
-                            .unwrap_or_default();
-                            if !encoded.is_empty() {
-                                if let Some(ref mut lim) = relay_limiter {
-                                    let delay = lim.consume(encoded.len());
-                                    if !delay.is_zero() {
-                                        tokio::time::sleep(delay).await;
+                            let is_first = last_sent_seq == 0;
+                            let want_h264 = cfg!(any(target_os = "macos", target_os = "windows"))
+                                && client_accepts_h264
+                                && !h264_failed
+                                && (mask_outbound || !is_loopback);
+
+                            if !mask_outbound && is_loopback && base_max_h == 0 && !want_h264 {
+                                if let Some((w, h, s, rot, rgba)) = backend.latest_rgba_frame(tid) {
+                                    let _ = qos.take_force_keyframe();
+                                    let encoded = encode_raw_video_frame_packet(&rgba, w, h, s, rot);
+                                    if !encoded.is_empty()
+                                        && video_tx
+                                            .try_send(ServerVideoOutbound {
+                                                payload: encoded,
+                                                seq: s,
+                                            })
+                                            .is_ok()
+                                    {
+                                        last_sent_seq = s;
                                     }
                                 }
-                                write_ws_frame(&mut writer, 0x2, &encoded, mask_outbound).await?;
-                                last_sent_seq = s;
+                            } else {
+                                let had_force_kf = qos.take_force_keyframe();
+                                let force_kf = had_force_kf || is_first;
+                                let b = Arc::clone(&backend);
+                                let tid_owned = tid.clone();
+                                if want_h264 {
+                                    let max_h = qos.target_max_height(
+                                        base_max_h,
+                                        is_first,
+                                        mask_outbound || !is_lan,
+                                        true,
+                                    );
+                                    let target_bps =
+                                        qos.target_h264_bitrate_bps(mask_outbound, is_lan);
+                                    let stream_fps = target_stream_fps;
+                                    let mut enc_opt = h264_encoder.take();
+                                    encode_task = Some(tokio::task::spawn_blocking(move || {
+                                        let Some((w, h, s, rot, rgba)) = b.latest_rgba_frame(&tid_owned) else {
+                                            return EncodeJobResult::Skipped {
+                                                encoder: enc_opt,
+                                                next_prev: None,
+                                                restore_force_kf: had_force_kf,
+                                            };
+                                        };
+                                        let (ew, eh, scaled) =
+                                            downscale_rgba_if_needed(&rgba, w, h, max_h);
+                                        let src = scaled.as_deref().unwrap_or(&rgba);
+                                        if enc_opt.is_none() {
+                                            enc_opt = VideoToolboxH264Encoder::new(
+                                                ew, eh, stream_fps, target_bps,
+                                            )
+                                            .ok();
+                                        }
+                                        let res = match enc_opt {
+                                            Some(ref mut enc) => {
+                                                enc.set_fps(stream_fps);
+                                                enc.set_bitrate(target_bps);
+                                                enc.encode_rgba(src, ew, eh, force_kf)
+                                            }
+                                            None => Err("VideoToolbox init failed".to_owned()),
+                                        };
+                                        EncodeJobResult::H264 {
+                                            seq: s,
+                                            rot,
+                                            res,
+                                            encoder: enc_opt,
+                                        }
+                                    }));
+                                } else if mask_outbound || !is_lan {
+                                    let max_h = qos.target_max_height(
+                                        base_max_h,
+                                        is_first,
+                                        mask_outbound || !is_lan,
+                                        false,
+                                    );
+                                    let prev_opt = if force_kf { None } else { prev_rgb565.take() };
+                                    encode_task = Some(tokio::task::spawn_blocking(move || {
+                                        let Some((w, h, s, rot, rgba)) = b.latest_rgba_frame(&tid_owned) else {
+                                            return EncodeJobResult::Skipped {
+                                                encoder: None,
+                                                next_prev: prev_opt,
+                                                restore_force_kf: had_force_kf,
+                                            };
+                                        };
+                                        let (encoded, next_prev, unchanged) =
+                                            encode_wan_rgb565_packet(
+                                                &rgba, w, h, s, rot, max_h, prev_opt,
+                                            );
+                                        EncodeJobResult::WanRgb565 {
+                                            seq: s,
+                                            encoded,
+                                            next_prev,
+                                            unchanged,
+                                        }
+                                    }));
+                                } else {
+                                    encode_task = Some(tokio::task::spawn_blocking(move || {
+                                        let Some((w, h, s, rot, rgba)) = b.latest_rgba_frame(&tid_owned) else {
+                                            return EncodeJobResult::Skipped {
+                                                encoder: None,
+                                                next_prev: None,
+                                                restore_force_kf: had_force_kf,
+                                            };
+                                        };
+                                        let encoded = encode_video_frame_packet(
+                                            &rgba, w, h, s, rot, base_max_h,
+                                        );
+                                        EncodeJobResult::LanZlib { seq: s, encoded }
+                                    }));
+                                }
                             }
                         }
                     }
                 }
+            } else {
+                if let Some(h) = encode_task.take() {
+                    h.abort();
+                }
+                prev_rgb565 = None;
+                h264_encoder = None;
             }
         }
 
-        let tick_sleep = if subscribed_target.is_some() {
-            frame_interval
+        let wake_deadline = if subscribed_target.is_some() {
+            if !qos.can_send(Instant::now(), !mask_outbound && is_lan) || video_tx.capacity() == 0 {
+                // Prevent tight 100% CPU wakeups while waiting for in-flight WAN ACKs or writer drain.
+                tokio::time::Instant::now()
+                    + frame_interval.clamp(Duration::from_millis(4), Duration::from_millis(16))
+            } else if client_accepts_h264 {
+                // Low-latency 2.5ms poll for hardware H.264 ring so 60–144 FPS frames flush with <3ms jitter.
+                tokio::time::Instant::now() + Duration::from_micros(2_500)
+            } else {
+                next_frame_at
+            }
         } else {
-            Duration::from_millis(250)
+            tokio::time::Instant::now() + Duration::from_millis(250)
         };
 
         tokio::select! {
@@ -268,35 +1191,184 @@ async fn serve_krp_ws_stream(
             read_res = reader.read(&mut chunk) => {
                 match read_res {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => rx_buf.extend_from_slice(&chunk[..n]),
+                    Ok(n) => {
+                        if let Some(tx) = on_paired.take() {
+                            let _ = tx.send(());
+                        }
+                        rx_buf.extend_from_slice(&chunk[..n]);
+                    }
                 }
             }
-            _ = tokio::time::sleep(tick_sleep) => {}
+            async_reply = async_rpc_rx.recv() => {
+                if let Some((req_id, replies)) = async_reply {
+                    for msg in replies {
+                        if let Ok(json) = serialize_rpc_reply(&msg, req_id) {
+                            send_ctrl!(ServerCtrlOutbound::Text(json));
+                        }
+                    }
+                }
+            }
+            sent_ev = video_sent_rx.recv() => {
+                match sent_ev {
+                    Some((sent_seq, _send_dur)) => {
+                        qos.record_sent(sent_seq, Instant::now());
+                    }
+                    None => break,
+                }
+            }
+            enc_done = async {
+                match encode_task.as_mut() {
+                    Some(h) => h.await,
+                    None => std::future::pending().await,
+                }
+            }, if encode_task.is_some() => {
+                encode_task = None;
+                if let Ok(job_out) = enc_done {
+                    match job_out {
+                        EncodeJobResult::Skipped {
+                            encoder,
+                            next_prev,
+                            restore_force_kf,
+                        } => {
+                            if encoder.is_some() {
+                                h264_encoder = encoder;
+                            }
+                            if next_prev.is_some() {
+                                prev_rgb565 = next_prev;
+                            }
+                            if restore_force_kf {
+                                qos.force_keyframe = true;
+                            }
+                        }
+                        EncodeJobResult::H264 { seq, rot, res, encoder } => match res {
+                            Ok((annex_b, is_key, ew, eh)) => {
+                                h264_encoder = encoder;
+                                let hdr = VideoFrameHeader {
+                                    codec: VideoFrameCodec::H264AnnexB,
+                                    keyframe: is_key,
+                                    yuv444: false,
+                                    source_id: 0,
+                                    rotation_deg: rot,
+                                    width: ew,
+                                    height: eh,
+                                    seq,
+                                    payload_len: annex_b.len() as u32,
+                                };
+                                let encoded = hdr.encode_with_payload(&annex_b);
+                                if video_tx
+                                    .try_send(ServerVideoOutbound { payload: encoded, seq })
+                                    .is_ok()
+                                {
+                                    last_sent_seq = seq;
+                                }
+                            }
+                            Err(_) => {
+                                h264_encoder = None;
+                                h264_failed = true;
+                            }
+                        },
+                        EncodeJobResult::WanRgb565 { seq, encoded, next_prev, unchanged } => {
+                            prev_rgb565 = next_prev;
+                            if unchanged {
+                                last_sent_seq = seq;
+                            } else if !encoded.is_empty()
+                                && video_tx
+                                    .try_send(ServerVideoOutbound { payload: encoded, seq })
+                                    .is_ok()
+                            {
+                                last_sent_seq = seq;
+                            }
+                        }
+                        EncodeJobResult::LanZlib { seq, encoded } => {
+                            if !encoded.is_empty()
+                                && video_tx
+                                    .try_send(ServerVideoOutbound { payload: encoded, seq })
+                                    .is_ok()
+                            {
+                                last_sent_seq = seq;
+                            }
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(wake_deadline), if encode_task.is_none() => {}
         }
     }
 
+    if let Some(h) = encode_task.take() {
+        h.abort();
+    }
+    drop(ctrl_tx);
+    drop(video_tx);
+    let _ = tokio::time::timeout(Duration::from_millis(200), writer_handle).await;
+
+    for (_, up) in uploads.drain() {
+        let _ = fs::remove_file(&up.temp_path);
+    }
+    for (_, dl) in downloads.drain() {
+        if dl.delete_on_close {
+            let _ = fs::remove_file(&dl.file_path);
+        }
+    }
     Ok(())
+}
+
+fn serialize_rpc_reply(msg: &KrpRpcMessage, req_id: Option<u64>) -> Result<String, String> {
+    if let Some(id) = req_id {
+        let mut v = serde_json::to_value(msg).map_err(|e| e.to_string())?;
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("req_id".to_owned(), serde_json::json!(id));
+        }
+        serde_json::to_string(&v).map_err(|e| e.to_string())
+    } else {
+        serde_json::to_string(msg).map_err(|e| e.to_string())
+    }
+}
+
+fn is_safe_upload_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_rpc_text(
     txt: &str,
+    req_id: Option<u64>,
     backend: &Arc<dyn RemoteHostBackend>,
     is_lan: bool,
+    is_self_hosted_relay: bool,
+    e2ee_transcript_id: Option<&[u8; 32]>,
+    peer_ip: Option<IpAddr>,
+    auth_failures: &PeerAuthFailureMap,
     policy_override: Option<&EntitlementPolicy>,
     authenticated: &mut bool,
+    authenticated_client_platform: &mut String,
+    failed_auth_attempts: &mut u8,
     subscribed_target: &mut Option<String>,
+    client_accepts_h264: &mut bool,
+    target_stream_fps: &mut u32,
     frame_interval: &mut Duration,
     last_sent_seq: &mut u32,
+    qos: &mut VideoQosController,
+    auto_clipboard_enabled: &mut bool,
+    last_pushed_clipboard: &Arc<Mutex<String>>,
     uploads: &mut HashMap<String, InFlightUpload>,
-) -> Vec<KrpRpcMessage> {
+    downloads: &mut HashMap<String, InFlightDownload>,
+    async_rpc_tx: &mpsc::UnboundedSender<(Option<u64>, Vec<KrpRpcMessage>)>,
+) -> (Vec<KrpRpcMessage>, bool) {
     let req: KrpRpcRequest = match serde_json::from_str(txt) {
         Ok(r) => r,
         Err(err) => {
-            return vec![KrpRpcMessage::Error {
-                code: "bad_request".into(),
-                message: format!("invalid RPC JSON: {err}"),
-            }];
+            return (
+                vec![KrpRpcMessage::Error {
+                    code: "bad_request".into(),
+                    message: format!("invalid RPC JSON: {err}"),
+                }],
+                false,
+            );
         }
     };
 
@@ -305,47 +1377,196 @@ async fn handle_rpc_text(
         .unwrap_or_else(|| backend.entitlement_policy());
 
     if let KrpRpcRequest::Hello {
+        client_name,
+        client_platform,
         security_pin,
         account_user_id,
+        pin_channel_binding_hex,
         ..
     } = &req
     {
+        if is_peer_rate_limited(auth_failures, peer_ip) {
+            return (
+                vec![KrpRpcMessage::Error {
+                    code: "rate_limited".into(),
+                    message: "too many invalid authentication attempts from this address; wait 5 minutes".into(),
+                }],
+                true,
+            );
+        }
+        let is_private_scope = account_user_id
+            .as_deref()
+            .is_some_and(|u| u.starts_with("private:"))
+            || backend
+                .bound_account_user_id()
+                .as_deref()
+                .is_some_and(|u| u.starts_with("private:"));
+        let effective_self_hosted = is_self_hosted_relay || is_private_scope;
+
+        if is_lan
+            && backend.bound_account_user_id().is_none()
+            && !backend.requires_pin()
+            && !backend.allows_manual_approval()
+        {
+            return (
+                vec![KrpRpcMessage::Error {
+                    code: "auth_required".into(),
+                    message: "host is not signed in to KuKu Cloud and has no security code/token configured; sign in or enable a security code first".into(),
+                }],
+                true,
+            );
+        }
         if let Some(host_uid) = backend.bound_account_user_id() {
             if account_user_id.as_deref() != Some(host_uid.as_str()) {
                 *authenticated = false;
-                return vec![KrpRpcMessage::Error {
-                    code: "cross_account_forbidden".into(),
-                    message: "cross-account control is disabled: only devices signed into the same KuKu account may connect".into(),
-                }];
+                *failed_auth_attempts = failed_auth_attempts.saturating_add(1);
+                record_peer_auth_failure(auth_failures, peer_ip);
+                let fatal = *failed_auth_attempts >= 5;
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "cross_account_forbidden".into(),
+                        message: "cross-account control is disabled: only devices signed into the same KuKu account may connect".into(),
+                    }],
+                    fatal,
+                );
             }
         }
-        if !backend.verify_pin(security_pin.as_deref()) {
-            *authenticated = false;
-            return vec![KrpRpcMessage::Error {
-                code: "unauthorized".into(),
-                message: "invalid 6-digit remote security PIN".into(),
-            }];
+
+        let needs_verify = backend.requires_verification_for(
+            account_user_id.as_deref(),
+            effective_self_hosted,
+            is_lan,
+        );
+        if needs_verify {
+            let supplied_raw_pin = security_pin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let supplied_bound_proof = pin_channel_binding_hex
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let supplied_any_credential =
+                supplied_bound_proof.is_some() || (e2ee_transcript_id.is_none() && supplied_raw_pin.is_some());
+
+            let verified_by_secret = if let Some(tid) = e2ee_transcript_id {
+                // Over E2EE relay sessions, ONLY accept transcript-bound HMAC proofs so an active
+                // X25519 MITM relay cannot forward or replay credentials across two legs!
+                match supplied_bound_proof {
+                    Some(proof) => backend.verify_pin_channel_bound(tid, proof).unwrap_or(false),
+                    None => false,
+                }
+            } else if supplied_raw_pin.is_some() {
+                backend.verify_pin_or_token(supplied_raw_pin)
+            } else {
+                false
+            };
+
+            if !verified_by_secret {
+                if !supplied_any_credential && backend.allows_manual_approval() {
+                    let base_peer = peer_ip.map(|ip| ip.to_string()).unwrap_or_else(|| {
+                        if effective_self_hosted {
+                            "self-hosted-relay".into()
+                        } else {
+                            "cloud-relay".into()
+                        }
+                    });
+                    let peer_desc = match e2ee_transcript_id {
+                        Some(tid) => format!("{base_peer} [E2EE #{}]", crate::e2ee::transcript_sas_code(tid)),
+                        None => base_peer,
+                    };
+                    if let Some(rx) = backend.enqueue_manual_approval(
+                        client_name,
+                        client_platform,
+                        &peer_desc,
+                        effective_self_hosted,
+                    ) {
+                        let approved = tokio::time::timeout(Duration::from_secs(30), rx)
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .unwrap_or(false);
+                        if !approved {
+                            *authenticated = false;
+                            return (
+                                vec![KrpRpcMessage::Error {
+                                    code: "manual_rejected".into(),
+                                    message: "被控端已拒绝或超时未确认本次远控申请".into(),
+                                }],
+                                true,
+                            );
+                        }
+                    } else {
+                        *authenticated = false;
+                        return (
+                            vec![KrpRpcMessage::Error {
+                                code: "pin_or_token_required".into(),
+                                message: "pin_or_token_required: 请输入被控端安全码或 5 分钟动态安全令牌".into(),
+                            }],
+                            false,
+                        );
+                    }
+                } else if !supplied_any_credential {
+                    *authenticated = false;
+                    return (
+                        vec![KrpRpcMessage::Error {
+                            code: "pin_or_token_required".into(),
+                            message: if effective_self_hosted {
+                                "pin_or_token_required: 自建节点强制开启安全验证，请输入安全码或 5 分钟动态安全令牌".into()
+                            } else {
+                                "pin_or_token_required: 请输入被控端安全码或 5 分钟动态安全令牌".into()
+                            },
+                        }],
+                        false,
+                    );
+                } else {
+                    *authenticated = false;
+                    *failed_auth_attempts = failed_auth_attempts.saturating_add(1);
+                    record_peer_auth_failure(auth_failures, peer_ip);
+                    let fatal = *failed_auth_attempts >= 5;
+                    return (
+                        vec![KrpRpcMessage::Error {
+                            code: if fatal { "rate_limited".into() } else { "unauthorized".into() },
+                            message: if fatal {
+                                "安全码或安全令牌连续错误次数过多，连接已关闭".into()
+                            } else {
+                                "安全码或动态安全令牌错误".into()
+                            },
+                        }],
+                        fatal,
+                    );
+                }
+            }
         }
         *authenticated = true;
+        *authenticated_client_platform = client_platform.trim().to_ascii_lowercase();
+        *failed_auth_attempts = 0;
+        clear_peer_auth_failures(auth_failures, peer_ip);
         let (host_id, host_name, host_platform) = backend.host_identity();
-        return vec![KrpRpcMessage::Welcome {
-            host_id,
-            host_name,
-            host_platform,
-            protocol_version: KRP_PROTOCOL_VERSION,
-            policy: effective_policy,
-            targets: backend.list_targets(),
-        }];
+        return (
+            vec![KrpRpcMessage::Welcome {
+                host_id,
+                host_name,
+                host_platform,
+                protocol_version: KRP_PROTOCOL_VERSION,
+                policy: effective_policy,
+                targets: backend.list_targets(),
+            }],
+            false,
+        );
     }
 
     if !*authenticated {
-        return vec![KrpRpcMessage::Error {
-            code: "unauthorized".into(),
-            message: "authenticate via Hello before invoking KRP commands".into(),
-        }];
+        return (
+            vec![KrpRpcMessage::Error {
+                code: "unauthorized".into(),
+                message: "authenticate via Hello before invoking KRP commands".into(),
+            }],
+            false,
+        );
     }
 
-    match req {
+    let replies = match req {
         KrpRpcRequest::Hello { .. } => unreachable!(),
         KrpRpcRequest::ListTargets => vec![KrpRpcMessage::TargetsSnapshot {
             targets: backend.list_targets(),
@@ -401,11 +1622,18 @@ async fn handle_rpc_text(
                 }],
             }
         }
-        KrpRpcRequest::SubscribeStream { target_id, max_fps } => {
+        KrpRpcRequest::SubscribeStream {
+            target_id,
+            max_fps,
+            accepted_codecs,
+        } => {
             let eff_fps = effective_policy.effective_fps(max_fps, is_lan);
+            *target_stream_fps = eff_fps.max(1);
             *frame_interval = Duration::from_millis((1000 / eff_fps.max(1)).max(6) as u64);
             *subscribed_target = Some(target_id.clone());
+            *client_accepts_h264 = accepted_codecs.contains(&VideoFrameCodec::H264AnnexB);
             *last_sent_seq = 0;
+            backend.set_h264_fps(&target_id, *target_stream_fps);
             vec![KrpRpcMessage::ActionOk {
                 action: "subscribe_stream".into(),
                 detail: format!("streaming {target_id} at up to {eff_fps} fps"),
@@ -466,42 +1694,43 @@ async fn handle_rpc_text(
             package_name,
             orientation,
         } => {
-            let mut events = vec![KrpRpcMessage::AppLaunchProgress {
-                target_id: target_id.clone(),
-                package_name: package_name.clone(),
-                stage: "booting_vm".into(),
-                progress_pct: 35,
-            }];
+            let eff_fps = effective_policy.effective_fps(120, is_lan);
+            *frame_interval = Duration::from_millis((1000 / eff_fps.max(1)).max(6) as u64);
+            *subscribed_target = Some(target_id.clone());
+            *last_sent_seq = 0;
             let b = Arc::clone(backend);
-            let tid = target_id.clone();
-            let pkg = package_name.clone();
-            match tokio::task::spawn_blocking(move || {
-                b.launch_app(&tid, &pkg, true, orientation.as_deref())
-            })
-            .await
-            {
-                Ok(Ok(_)) => {
-                    let eff_fps = effective_policy.effective_fps(120, is_lan);
-                    *frame_interval = Duration::from_millis((1000 / eff_fps.max(1)).max(6) as u64);
-                    *subscribed_target = Some(target_id.clone());
-                    *last_sent_seq = 0;
-                    events.push(KrpRpcMessage::AppLaunchProgress {
+            let tx = async_rpc_tx.clone();
+            tokio::spawn(async move {
+                let tid = target_id.clone();
+                let pkg = package_name.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    b.launch_app(&tid, &pkg, true, orientation.as_deref())
+                })
+                .await;
+                let reply = match res {
+                    Ok(Ok(_)) => KrpRpcMessage::AppLaunchProgress {
                         target_id,
                         package_name,
                         stage: "ready".into(),
                         progress_pct: 100,
-                    });
-                }
-                Ok(Err(e)) => events.push(KrpRpcMessage::Error {
-                    code: "ensure_app_failed".into(),
-                    message: e,
-                }),
-                Err(e) => events.push(KrpRpcMessage::Error {
-                    code: "internal".into(),
-                    message: e.to_string(),
-                }),
-            }
-            events
+                    },
+                    Ok(Err(e)) => KrpRpcMessage::Error {
+                        code: "ensure_app_failed".into(),
+                        message: e,
+                    },
+                    Err(e) => KrpRpcMessage::Error {
+                        code: "internal".into(),
+                        message: e.to_string(),
+                    },
+                };
+                let _ = tx.send((req_id, vec![reply]));
+            });
+            vec![KrpRpcMessage::AppLaunchProgress {
+                target_id: String::new(),
+                package_name: String::new(),
+                stage: "booting_vm".into(),
+                progress_pct: 35,
+            }]
         }
         KrpRpcRequest::UploadPackageInit {
             upload_id,
@@ -510,22 +1739,63 @@ async fn handle_rpc_text(
             total_bytes,
             sha256,
             auto_launch,
+            transfer_kind,
+            dest_dir,
         } => {
+            if !is_safe_upload_id(&upload_id) {
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "bad_upload_id".into(),
+                        message: "upload_id contains disallowed characters".into(),
+                    }],
+                    false,
+                );
+            }
+            if uploads.len() >= 8 {
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "too_many_uploads".into(),
+                        message: "maximum concurrent uploads reached".into(),
+                    }],
+                    false,
+                );
+            }
             if !effective_policy.allows_package_upload(total_bytes) {
-                return vec![KrpRpcMessage::Error {
-                    code: "quota_exceeded".into(),
-                    message: format!(
-                        "package size exceeds current plan ceiling ({} MB)",
-                        effective_policy.max_apk_upload_mb
-                    ),
-                }];
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "quota_exceeded".into(),
+                        message: format!(
+                            "package size exceeds current plan ceiling ({} MB)",
+                            effective_policy.max_apk_upload_mb
+                        ),
+                    }],
+                    false,
+                );
             }
             let staging = backend.staging_dir();
             let _ = fs::create_dir_all(&staging);
-            let ext = if file_name.to_ascii_lowercase().ends_with(".apks") {
-                "apks"
+            let kind = transfer_kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("package")
+                .to_ascii_lowercase();
+            let ext: String = if kind == "file" {
+                Path::new(&file_name)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| {
+                        s.chars()
+                            .filter(|c| c.is_ascii_alphanumeric())
+                            .take(12)
+                            .collect::<String>()
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "bin".to_owned())
+            } else if file_name.to_ascii_lowercase().ends_with(".apks") {
+                "apks".to_owned()
             } else {
-                "apk"
+                "apk".to_owned()
             };
             let clean_sha: String = sha256
                 .chars()
@@ -533,10 +1803,13 @@ async fn handle_rpc_text(
                 .collect::<String>()
                 .to_ascii_lowercase();
             if clean_sha.len() != 64 {
-                return vec![KrpRpcMessage::Error {
-                    code: "bad_sha256".into(),
-                    message: "sha256 must be 64 hex characters".into(),
-                }];
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "bad_sha256".into(),
+                        message: "sha256 must be 64 hex characters".into(),
+                    }],
+                    false,
+                );
             }
 
             let final_path = staging.join(format!("{clean_sha}.{ext}"));
@@ -549,10 +1822,13 @@ async fn handle_rpc_text(
             if !dedup_hit {
                 let _ = fs::remove_file(&temp_path);
                 if let Err(err) = fs::File::create(&temp_path) {
-                    return vec![KrpRpcMessage::Error {
-                        code: "io_error".into(),
-                        message: format!("cannot create staging file: {err}"),
-                    }];
+                    return (
+                        vec![KrpRpcMessage::Error {
+                            code: "io_error".into(),
+                            message: format!("cannot create staging file: {err}"),
+                        }],
+                        false,
+                    );
                 }
             }
 
@@ -565,6 +1841,8 @@ async fn handle_rpc_text(
                     total_bytes,
                     received_bytes: if dedup_hit { total_bytes } else { 0 },
                     auto_launch,
+                    transfer_kind: kind,
+                    dest_dir,
                     temp_path,
                     final_path,
                     dedup_ready: dedup_hit,
@@ -581,23 +1859,42 @@ async fn handle_rpc_text(
             data_base64,
         } => {
             let Some(up) = uploads.get_mut(&upload_id) else {
-                return vec![KrpRpcMessage::Error {
-                    code: "unknown_upload".into(),
-                    message: "upload session not found".into(),
-                }];
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "unknown_upload".into(),
+                        message: "upload session not found".into(),
+                    }],
+                    false,
+                );
             };
             if up.dedup_ready {
-                return vec![KrpRpcMessage::UploadAck {
-                    upload_id,
-                    received_bytes: up.total_bytes,
-                }];
+                return (
+                    vec![KrpRpcMessage::UploadAck {
+                        upload_id,
+                        received_bytes: up.total_bytes,
+                    }],
+                    false,
+                );
             }
             let Some(bytes) = base64_decode(&data_base64) else {
-                return vec![KrpRpcMessage::Error {
-                    code: "bad_base64".into(),
-                    message: "invalid chunk base64".into(),
-                }];
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "bad_base64".into(),
+                        message: "invalid chunk base64".into(),
+                    }],
+                    false,
+                );
             };
+            let end = offset.saturating_add(bytes.len() as u64);
+            if end > up.total_bytes || bytes.len() > 2 * 1024 * 1024 {
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "quota_exceeded".into(),
+                        message: "upload chunk offset/size exceeds declared package length".into(),
+                    }],
+                    false,
+                );
+            }
             let write_res = OpenOptions::new()
                 .write(true)
                 .open(&up.temp_path)
@@ -606,12 +1903,15 @@ async fn handle_rpc_text(
                     f.write_all(&bytes)
                 });
             if let Err(err) = write_res {
-                return vec![KrpRpcMessage::Error {
-                    code: "io_error".into(),
-                    message: format!("chunk write failed: {err}"),
-                }];
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "io_error".into(),
+                        message: format!("chunk write failed: {err}"),
+                    }],
+                    false,
+                );
             }
-            up.received_bytes = up.received_bytes.max(offset + bytes.len() as u64);
+            up.received_bytes = up.received_bytes.max(end);
             vec![KrpRpcMessage::UploadAck {
                 upload_id,
                 received_bytes: up.received_bytes,
@@ -619,69 +1919,101 @@ async fn handle_rpc_text(
         }
         KrpRpcRequest::UploadPackageCommit { upload_id } => {
             let Some(up) = uploads.remove(&upload_id) else {
-                return vec![KrpRpcMessage::Error {
-                    code: "unknown_upload".into(),
-                    message: "upload session not found".into(),
-                }];
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "unknown_upload".into(),
+                        message: "upload session not found".into(),
+                    }],
+                    false,
+                );
             };
-            if !up.dedup_ready {
-                let Ok(bytes) = fs::read(&up.temp_path) else {
-                    return vec![KrpRpcMessage::InstallStatus {
-                        upload_id,
-                        target_id: up.target_id,
-                        package_name: None,
-                        status: "failed".into(),
-                        detail: format!("unable to read staged package {}", up.file_name),
-                    }];
-                };
-                let actual_sha = sha256_hex(&bytes);
-                if actual_sha != up.expected_sha256 {
-                    let _ = fs::remove_file(&up.temp_path);
-                    return vec![KrpRpcMessage::InstallStatus {
-                        upload_id,
-                        target_id: up.target_id,
-                        package_name: None,
-                        status: "failed".into(),
-                        detail: format!(
-                            "SHA-256 mismatch (expected {}, got {actual_sha})",
-                            up.expected_sha256
-                        ),
-                    }];
-                }
-                let _ = fs::rename(&up.temp_path, &up.final_path);
-            }
-
             let b = Arc::clone(backend);
-            let tid = up.target_id.clone();
-            let final_path = up.final_path.clone();
-            let auto_launch = up.auto_launch;
-            match tokio::task::spawn_blocking(move || {
-                b.install_staged_package(&tid, &final_path, auto_launch)
-            })
-            .await
-            {
-                Ok(Ok((pkg_opt, detail))) => vec![KrpRpcMessage::InstallStatus {
-                    upload_id,
-                    target_id: up.target_id,
-                    package_name: pkg_opt,
-                    status: "succeeded".into(),
-                    detail,
-                }],
-                Ok(Err(err)) => vec![KrpRpcMessage::InstallStatus {
-                    upload_id,
-                    target_id: up.target_id,
-                    package_name: None,
-                    status: "failed".into(),
-                    detail: err,
-                }],
-                Err(err) => vec![KrpRpcMessage::InstallStatus {
-                    upload_id,
-                    target_id: up.target_id,
-                    package_name: None,
-                    status: "failed".into(),
-                    detail: err.to_string(),
-                }],
-            }
+            let tx = async_rpc_tx.clone();
+            tokio::spawn(async move {
+                if !up.dedup_ready {
+                    let tmp_path = up.temp_path.clone();
+                    let actual_sha = match tokio::task::spawn_blocking(move || sha256_file_hex(&tmp_path))
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                    {
+                        Some(s) => s,
+                        None => {
+                            let _ = fs::remove_file(&up.temp_path);
+                            let _ = tx.send((
+                                req_id,
+                                vec![KrpRpcMessage::InstallStatus {
+                                    upload_id,
+                                    target_id: up.target_id,
+                                    package_name: None,
+                                    status: "failed".into(),
+                                    detail: format!("unable to read staged package {}", up.file_name),
+                                }],
+                            ));
+                            return;
+                        }
+                    };
+                    if actual_sha != up.expected_sha256 {
+                        let _ = fs::remove_file(&up.temp_path);
+                        let _ = tx.send((
+                            req_id,
+                            vec![KrpRpcMessage::InstallStatus {
+                                upload_id,
+                                target_id: up.target_id,
+                                package_name: None,
+                                status: "failed".into(),
+                                detail: format!(
+                                    "SHA-256 mismatch (expected {}, got {actual_sha})",
+                                    up.expected_sha256
+                                ),
+                            }],
+                        ));
+                        return;
+                    }
+                    let _ = fs::rename(&up.temp_path, &up.final_path);
+                }
+
+                let tid = up.target_id.clone();
+                let final_path = up.final_path.clone();
+                let auto_launch = up.auto_launch;
+                let file_name = up.file_name.clone();
+                let dest_dir = up.dest_dir.clone();
+                let is_generic_file = up.transfer_kind == "file";
+                let msg = match tokio::task::spawn_blocking(move || {
+                    if is_generic_file {
+                        b.push_staged_file_to(&tid, &final_path, &file_name, dest_dir.as_deref())
+                            .map(|dest| (None, dest))
+                    } else {
+                        b.install_staged_package(&tid, &final_path, auto_launch)
+                    }
+                })
+                .await
+                {
+                    Ok(Ok((pkg_opt, detail))) => KrpRpcMessage::InstallStatus {
+                        upload_id,
+                        target_id: up.target_id,
+                        package_name: pkg_opt,
+                        status: "succeeded".into(),
+                        detail,
+                    },
+                    Ok(Err(err)) => KrpRpcMessage::InstallStatus {
+                        upload_id,
+                        target_id: up.target_id,
+                        package_name: None,
+                        status: "failed".into(),
+                        detail: err,
+                    },
+                    Err(err) => KrpRpcMessage::InstallStatus {
+                        upload_id,
+                        target_id: up.target_id,
+                        package_name: None,
+                        status: "failed".into(),
+                        detail: err.to_string(),
+                    },
+                };
+                let _ = tx.send((req_id, vec![msg]));
+            });
+            Vec::new()
         }
         KrpRpcRequest::SetBlackoutKeepAwake { target_id, enabled } => {
             match backend.set_blackout_keepawake(&target_id, enabled) {
@@ -703,6 +2035,9 @@ async fn handle_rpc_text(
             }],
         },
         KrpRpcRequest::SetClipboard { target_id, text } => {
+            if let Ok(mut g) = last_pushed_clipboard.lock() {
+                *g = text.clone();
+            }
             match backend.set_clipboard(&target_id, &text) {
                 Ok(()) => vec![KrpRpcMessage::ActionOk {
                     action: "set_clipboard".into(),
@@ -714,7 +2049,327 @@ async fn handle_rpc_text(
                 }],
             }
         }
-    }
+        KrpRpcRequest::CaptureThumbnail {
+            target_id,
+            max_width,
+        } => {
+            let b = Arc::clone(backend);
+            let tid = target_id.clone();
+            let cap_w = max_width.clamp(120, 640);
+            match tokio::task::spawn_blocking(move || {
+                let (w, h, _seq, _rot, rgba) = b
+                    .latest_rgba_frame(&tid)
+                    .ok_or_else(|| "no live framebuffer available yet".to_owned())?;
+                if w == 0 || h == 0 || rgba.is_empty() {
+                    return Err("empty framebuffer".to_owned());
+                }
+                let max_h = if w > cap_w {
+                    ((h as u64 * cap_w as u64) / w as u64).max(2) as u32
+                } else {
+                    0
+                };
+                let (tw, th, scaled) = downscale_rgba_if_needed(&rgba, w, h, max_h);
+                let src = scaled.as_deref().unwrap_or(&rgba);
+                let png_bytes = encode_rgba_png(tw, th, src);
+                if png_bytes.is_empty() {
+                    return Err("failed to encode thumbnail PNG".to_owned());
+                }
+                Ok::<(u32, u32, String), String>((tw, th, crate::ws::base64_encode(&png_bytes)))
+            })
+            .await
+            {
+                Ok(Ok((width, height, png_base64))) => vec![KrpRpcMessage::ThumbnailFrame {
+                    target_id,
+                    width,
+                    height,
+                    png_base64,
+                }],
+                Ok(Err(message)) => vec![KrpRpcMessage::Error {
+                    code: "thumbnail_unavailable".into(),
+                    message,
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
+                }],
+            }
+        }
+        KrpRpcRequest::ListFiles { target_id, path } => {
+            let b = Arc::clone(backend);
+            match tokio::task::spawn_blocking(move || b.list_remote_files(&target_id, path.as_deref()).map(|res| (target_id, res))).await {
+                Ok(Ok((tid, (current_path, parent_path, entries)))) => vec![KrpRpcMessage::FilesList {
+                    target_id: tid,
+                    current_path,
+                    parent_path,
+                    entries,
+                }],
+                Ok(Err(message)) => vec![KrpRpcMessage::Error {
+                    code: "list_files_failed".into(),
+                    message,
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
+                }],
+            }
+        }
+        KrpRpcRequest::CreateDir { target_id, path } => {
+            let b = Arc::clone(backend);
+            match tokio::task::spawn_blocking(move || b.create_remote_dir(&target_id, &path)).await {
+                Ok(Ok(())) => vec![KrpRpcMessage::ActionOk {
+                    action: "create_dir".into(),
+                    detail: "created".into(),
+                }],
+                Ok(Err(message)) => vec![KrpRpcMessage::Error {
+                    code: "create_dir_failed".into(),
+                    message,
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
+                }],
+            }
+        }
+        KrpRpcRequest::DeleteFile { target_id, path } => {
+            let b = Arc::clone(backend);
+            match tokio::task::spawn_blocking(move || b.delete_remote_file(&target_id, &path)).await {
+                Ok(Ok(())) => vec![KrpRpcMessage::ActionOk {
+                    action: "delete_file".into(),
+                    detail: "deleted".into(),
+                }],
+                Ok(Err(message)) => vec![KrpRpcMessage::Error {
+                    code: "delete_file_failed".into(),
+                    message,
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
+                }],
+            }
+        }
+        KrpRpcRequest::DownloadFileInit {
+            transfer_id,
+            target_id,
+            remote_path,
+        } => {
+            if !is_safe_upload_id(&transfer_id) {
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "bad_transfer_id".into(),
+                        message: "transfer_id contains disallowed characters".into(),
+                    }],
+                    false,
+                );
+            }
+            if downloads.len() >= 8 {
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "too_many_downloads".into(),
+                        message: "maximum concurrent downloads reached".into(),
+                    }],
+                    false,
+                );
+            }
+            let b = Arc::clone(backend);
+            match tokio::task::spawn_blocking(move || {
+                let (file_path, file_name, delete_on_close) =
+                    b.stage_remote_file_for_download(&target_id, &remote_path)?;
+                let meta = match fs::metadata(&file_path) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        if delete_on_close {
+                            let _ = fs::remove_file(&file_path);
+                        }
+                        return Err(format!("unable to stat remote file: {e}"));
+                    }
+                };
+                let sha256 = match sha256_file_hex(&file_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if delete_on_close {
+                            let _ = fs::remove_file(&file_path);
+                        }
+                        return Err(format!("unable to hash remote file: {e}"));
+                    }
+                };
+                Ok::<(PathBuf, String, u64, String, bool), String>((
+                    file_path,
+                    file_name,
+                    meta.len(),
+                    sha256,
+                    delete_on_close,
+                ))
+            })
+            .await
+            {
+                Ok(Ok((file_path, file_name, total_bytes, sha256, delete_on_close))) => {
+                    downloads.insert(
+                        transfer_id.clone(),
+                        InFlightDownload {
+                            file_path,
+                            total_bytes,
+                            delete_on_close,
+                        },
+                    );
+                    vec![KrpRpcMessage::DownloadReady {
+                        transfer_id,
+                        file_name,
+                        total_bytes,
+                        sha256,
+                    }]
+                }
+                Ok(Err(message)) => vec![KrpRpcMessage::Error {
+                    code: "download_init_failed".into(),
+                    message,
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
+                }],
+            }
+        }
+        KrpRpcRequest::DownloadFileChunk {
+            transfer_id,
+            offset,
+            length,
+        } => {
+            let Some(dl) = downloads.get(&transfer_id) else {
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "unknown_download".into(),
+                        message: "download session not found".into(),
+                    }],
+                    false,
+                );
+            };
+            let file_path = dl.file_path.clone();
+            let total_bytes = dl.total_bytes;
+            let req_len = (length as usize).clamp(1, 2 * 1024 * 1024);
+            match tokio::task::spawn_blocking(move || {
+                let mut f = fs::File::open(&file_path).map_err(|e| format!("open failed: {e}"))?;
+                f.seek(SeekFrom::Start(offset))
+                    .map_err(|e| format!("seek failed: {e}"))?;
+                let mut buf = vec![0u8; req_len];
+                let mut total_read = 0usize;
+                while total_read < req_len {
+                    let n = f
+                        .read(&mut buf[total_read..])
+                        .map_err(|e| format!("read failed: {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    total_read += n;
+                }
+                buf.truncate(total_read);
+                let eof = offset.saturating_add(total_read as u64) >= total_bytes || total_read == 0;
+                Ok::<(bool, String), String>((eof, crate::ws::base64_encode(&buf)))
+            })
+            .await
+            {
+                Ok(Ok((eof, data_base64))) => vec![KrpRpcMessage::DownloadChunk {
+                    transfer_id,
+                    offset,
+                    eof,
+                    data_base64,
+                }],
+                Ok(Err(message)) => vec![KrpRpcMessage::Error {
+                    code: "download_chunk_failed".into(),
+                    message,
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
+                }],
+            }
+        }
+        KrpRpcRequest::DownloadFileClose { transfer_id } => {
+            if let Some(dl) = downloads.remove(&transfer_id) {
+                if dl.delete_on_close {
+                    let _ = fs::remove_file(&dl.file_path);
+                }
+            }
+            vec![KrpRpcMessage::ActionOk {
+                action: "download_close".into(),
+                detail: transfer_id,
+            }]
+        }
+        KrpRpcRequest::SetStreamQuality {
+            target_id,
+            preset,
+            max_fps,
+            max_height_px,
+            bitrate_kbps,
+        } => {
+            if let Some(fps_req) = max_fps {
+                let eff_fps = effective_policy.effective_fps(fps_req, is_lan).max(1);
+                *target_stream_fps = eff_fps;
+                *frame_interval = Duration::from_millis((1000 / eff_fps).max(6) as u64);
+                backend.set_h264_fps(&target_id, eff_fps);
+            }
+            qos.apply_quality_preset(preset, max_height_px, bitrate_kbps);
+            backend.request_h264_keyframe(&target_id);
+            vec![KrpRpcMessage::ActionOk {
+                action: "set_stream_quality".into(),
+                detail: format!("{preset:?}"),
+            }]
+        }
+        KrpRpcRequest::SendKeyCombo { target_id, combo } => {
+            let b = Arc::clone(backend);
+            let tid = target_id.clone();
+            let c = combo.clone();
+            match tokio::task::spawn_blocking(move || b.send_key_combo(&tid, &c)).await {
+                Ok(Ok(detail)) => vec![KrpRpcMessage::ActionOk {
+                    action: "send_key_combo".into(),
+                    detail,
+                }],
+                Ok(Err(message)) => vec![KrpRpcMessage::Error {
+                    code: "key_combo_failed".into(),
+                    message,
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
+                }],
+            }
+        }
+        KrpRpcRequest::SetAutoClipboard { enabled } => {
+            *auto_clipboard_enabled = enabled;
+            if enabled {
+                if let Some(ref tid) = *subscribed_target {
+                    if let Ok(cur) = backend.get_clipboard(tid) {
+                        if let Ok(mut g) = last_pushed_clipboard.lock() {
+                            *g = cur;
+                        }
+                    }
+                }
+            }
+            vec![KrpRpcMessage::ActionOk {
+                action: "set_auto_clipboard".into(),
+                detail: if enabled { "enabled" } else { "disabled" }.into(),
+            }]
+        }
+        KrpRpcRequest::SignOutHostAccount => {
+            let caller = authenticated_client_platform.as_str();
+            if !matches!(caller, "android" | "ios") {
+                vec![KrpRpcMessage::Error {
+                    code: "desktop_signout_forbidden".into(),
+                    message: "仅手机端可退出电脑端账号，电脑端不可退出任何账号".into(),
+                }]
+            } else {
+                match backend.sign_out_host_account(caller) {
+                    Ok(()) => vec![KrpRpcMessage::ActionOk {
+                        action: "sign_out_host_account".into(),
+                        detail: "signed_out".into(),
+                    }],
+                    Err(message) => vec![KrpRpcMessage::Error {
+                        code: "signout_failed".into(),
+                        message,
+                    }],
+                }
+            }
+        }
+    };
+    (replies, false)
 }
 
 pub fn compress_rgba_fast(rgba: &[u8]) -> Vec<u8> {
@@ -723,35 +2378,173 @@ pub fn compress_rgba_fast(rgba: &[u8]) -> Vec<u8> {
     enc.finish().unwrap_or_default()
 }
 
-/// Downscales an RGBA buffer proportionally when `height > max_height_px` (`max_height_px > 0`).
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xedb8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(tag);
+    out.extend_from_slice(payload);
+    let crc = crc32_ieee(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+/// Encodes an RGBA8888 pixel buffer into a compact standard PNG byte stream.
+pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if width == 0 || height == 0 || rgba.len() < expected {
+        return Vec::new();
+    }
+    let row_bytes = (width as usize) * 4;
+    let mut raw = Vec::with_capacity((row_bytes + 1) * (height as usize));
+    for y in 0..(height as usize) {
+        raw.push(0); // filter type 0 (None)
+        let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+        raw.extend_from_slice(row);
+    }
+    let mut enc = ZlibEncoder::new(Vec::with_capacity(raw.len() / 3), Compression::fast());
+    if enc.write_all(&raw).is_err() {
+        return Vec::new();
+    }
+    let Ok(idat) = enc.finish() else {
+        return Vec::new();
+    };
+    let mut png = Vec::with_capacity(64 + idat.len());
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(6); // RGBA color type
+    ihdr.push(0);
+    ihdr.push(0);
+    ihdr.push(0);
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &idat);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// Downscales an RGBA buffer proportionally when its short edge (`width.min(height)`) exceeds
+/// `max_short_edge_px` (`max_short_edge_px > 0`), using 2x2 bilinear filtering so Portrait VMs
+/// (`1080x1920` / `1080x2400`) keep 1:1 native clarity at `1080p` and scaled WAN text stays crisp.
 pub fn downscale_rgba_if_needed(
     rgba: &[u8],
     width: u32,
     height: u32,
-    max_height_px: u32,
+    max_short_edge_px: u32,
 ) -> (u32, u32, Option<Vec<u8>>) {
-    if max_height_px == 0 || height <= max_height_px || width == 0 || height == 0 {
+    let short_edge = width.min(height);
+    if max_short_edge_px == 0 || short_edge <= max_short_edge_px || width == 0 || height == 0 {
         return (width, height, None);
     }
-    let dst_h = max_height_px.max(2);
-    let dst_w = (((width as u64) * (dst_h as u64)) / (height as u64)).max(2) as u32;
-    let expected_src = (width as usize) * (height as usize) * 4;
+    let Some(expected_src) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return (width, height, None);
+    };
     if rgba.len() < expected_src {
         return (width, height, None);
     }
+
+    let raw_cap = max_short_edge_px.max(2);
+    let (mut dst_w, mut dst_h) = if width <= height {
+        let dw = raw_cap;
+        let dh = (((height as u64) * (dw as u64)) / (width as u64)).max(2) as u32;
+        (dw, dh)
+    } else {
+        let dh = raw_cap;
+        let dw = (((width as u64) * (dh as u64)) / (height as u64)).max(2) as u32;
+        (dw, dh)
+    };
+    if dst_w >= 4 {
+        dst_w &= !1;
+    }
+    if dst_h >= 4 {
+        dst_h &= !1;
+    }
+
     let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let src_row_bytes = (width as usize) * 4;
+    let dst_row_bytes = (dst_w as usize) * 4;
+
+    // Precompute horizontal 8-bit fixed-point bilinear coordinates & weights
+    let max_sx = width.saturating_sub(1) as usize;
+    let max_sy = height.saturating_sub(1) as usize;
+    let x_taps: Vec<(usize, usize, u32)> = (0..dst_w)
+        .map(|dx| {
+            let num = ((dx as u64 * 2 + 1) * (width as u64) * 128).saturating_sub(dst_w as u64 * 128);
+            let pos_fp8 = num / (dst_w as u64);
+            let x0 = ((pos_fp8 >> 8) as usize).min(max_sx);
+            let x1 = (x0 + 1).min(max_sx);
+            let wx = (pos_fp8 & 0xFF) as u32;
+            (x0 * 4, x1 * 4, wx)
+        })
+        .collect();
+
     for dy in 0..dst_h {
-        let sy = ((dy as u64 * height as u64) / dst_h as u64).min((height - 1) as u64) as usize;
-        let src_row = sy * (width as usize) * 4;
-        let dst_row = (dy as usize) * (dst_w as usize) * 4;
-        for dx in 0..dst_w {
-            let sx = ((dx as u64 * width as u64) / dst_w as u64).min((width - 1) as u64) as usize;
-            let sp = src_row + sx * 4;
-            let dp = dst_row + (dx as usize) * 4;
-            out[dp..dp + 4].copy_from_slice(&rgba[sp..sp + 4]);
+        let num_y = ((dy as u64 * 2 + 1) * (height as u64) * 128).saturating_sub(dst_h as u64 * 128);
+        let pos_y_fp8 = num_y / (dst_h as u64);
+        let y0 = ((pos_y_fp8 >> 8) as usize).min(max_sy);
+        let y1 = (y0 + 1).min(max_sy);
+        let wy = (pos_y_fp8 & 0xFF) as u32;
+        let iy = 256 - wy;
+
+        let row0 = &rgba[y0 * src_row_bytes..y0 * src_row_bytes + src_row_bytes];
+        let row1 = &rgba[y1 * src_row_bytes..y1 * src_row_bytes + src_row_bytes];
+        let dst_row = &mut out[(dy as usize) * dst_row_bytes..(dy as usize + 1) * dst_row_bytes];
+
+        for (&(x0b, x1b, wx), dst_px) in x_taps.iter().zip(dst_row.chunks_exact_mut(4)) {
+            let ix = 256 - wx;
+            let w00 = ix * iy;
+            let w10 = wx * iy;
+            let w01 = ix * wy;
+            let w11 = wx * wy;
+            for c in 0..3 {
+                let v = u32::from(row0[x0b + c]) * w00
+                    + u32::from(row0[x1b + c]) * w10
+                    + u32::from(row1[x0b + c]) * w01
+                    + u32::from(row1[x1b + c]) * w11;
+                dst_px[c] = ((v + 32_768) >> 16) as u8;
+            }
+            dst_px[3] = 255;
         }
     }
     (dst_w, dst_h, Some(out))
+}
+
+fn encode_raw_video_frame_packet(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    seq: u32,
+    rotation_deg: u16,
+) -> Vec<u8> {
+    let hdr = VideoFrameHeader {
+        codec: VideoFrameCodec::RawRgba,
+        keyframe: true,
+        yuv444: false,
+        source_id: 0,
+        rotation_deg,
+        width,
+        height,
+        seq,
+        payload_len: rgba.len() as u32,
+    };
+    hdr.encode_with_payload(rgba)
 }
 
 fn encode_video_frame_packet(
@@ -784,9 +2577,428 @@ fn encode_video_frame_packet(
     hdr.encode_with_payload(payload)
 }
 
+fn rgba_to_rgb565(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let px_count = (width as usize).saturating_mul(height as usize);
+    let needed = px_count.saturating_mul(4);
+    if rgba.len() < needed || px_count == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(px_count * 2);
+    for px in rgba[..needed].chunks_exact(4) {
+        let r5 = u16::from(px[0] >> 3);
+        let g6 = u16::from(px[1] >> 2);
+        let b5 = u16::from(px[2] >> 3);
+        let packed = (r5 << 11) | (g6 << 5) | b5;
+        out.extend_from_slice(&packed.to_le_bytes());
+    }
+    out
+}
+
+/// Encodes an adaptive low-bandwidth WAN/4G packet using 16-bit RGB565 + XOR frame delta + zlib.
+/// Returns `(packet, next_prev_rgb565, unchanged_skip)`.
+fn encode_wan_rgb565_packet(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    seq: u32,
+    rotation_deg: u16,
+    max_height_px: u32,
+    prev_opt: Option<(u32, u32, Vec<u8>)>,
+) -> (Vec<u8>, Option<(u32, u32, Vec<u8>)>, bool) {
+    let (ew, eh, scaled) = downscale_rgba_if_needed(rgba, width, height, max_height_px);
+    let src = scaled.as_deref().unwrap_or(rgba);
+    let cur = rgba_to_rgb565(src, ew, eh);
+    if cur.is_empty() {
+        return (Vec::new(), prev_opt, false);
+    }
+
+    let (codec, raw_payload, keyframe) = match prev_opt {
+        Some((pw, ph, ref prev)) if pw == ew && ph == eh && prev.len() == cur.len() => {
+            let mut delta = vec![0u8; cur.len()];
+            let mut changed_acc = 0u64;
+            let cur_chunks = cur.chunks_exact(8);
+            let prev_chunks = prev.chunks_exact(8);
+            let delta_chunks = delta.chunks_exact_mut(8);
+            let cur_rem = cur_chunks.remainder();
+            let prev_rem = prev_chunks.remainder();
+            for ((a, b), d) in cur_chunks.zip(prev_chunks).zip(delta_chunks) {
+                let va = u64::from_ne_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+                let vb = u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                let vx = va ^ vb;
+                changed_acc |= vx;
+                d.copy_from_slice(&vx.to_ne_bytes());
+            }
+            let tail_start = cur.len() - cur_rem.len();
+            for i in 0..cur_rem.len() {
+                let vx = cur_rem[i] ^ prev_rem[i];
+                changed_acc |= u64::from(vx);
+                delta[tail_start + i] = vx;
+            }
+            if changed_acc == 0 {
+                return (Vec::new(), Some((ew, eh, cur)), true);
+            }
+            (VideoFrameCodec::ZlibRgb565Delta, delta, false)
+        }
+        _ => (VideoFrameCodec::ZlibRgb565, cur.clone(), true),
+    };
+
+    let compressed = compress_rgba_fast(&raw_payload);
+    if compressed.is_empty() {
+        return (
+            encode_video_frame_packet(src, ew, eh, seq, rotation_deg, 0),
+            Some((ew, eh, cur)),
+            false,
+        );
+    }
+    let hdr = VideoFrameHeader {
+        codec,
+        keyframe,
+        yuv444: false,
+        source_id: 0,
+        rotation_deg,
+        width: ew,
+        height: eh,
+        seq,
+        payload_len: compressed.len() as u32,
+    };
+    (hdr.encode_with_payload(&compressed), Some((ew, eh, cur)), false)
+}
+
+/// RustDesk `video_qos`-inspired closed-loop congestion & quality controller.
+///
+/// Tracks per-frame ACK round-trip delay against a dynamic low-delay baseline, bounds in-flight
+/// unacknowledged frames over WAN/Relay to prevent TCP bufferbloat, requires consecutive congested
+/// ACKs before stepping down bitrate/resolution (ignoring single-packet jitter), and smoothly
+/// recovers quality once the link clears.
+#[derive(Debug)]
+pub(crate) struct VideoQosController {
+    in_flight: VecDeque<(u32, Instant)>,
+    peer_supports_ack: bool,
+    h264_active: bool,
+    baseline_rtt_ms: Option<f64>,
+    latest_rtt_ms: f64,
+    consecutive_bad: u8,
+    consecutive_good: u8,
+    quality_tier: u8, // 0 = best, 1 = medium, 2 = fast, 3 = survival
+    preset: StreamQualityPreset,
+    manual_max_height_px: Option<u32>,
+    manual_bitrate_bps: Option<u32>,
+    force_keyframe: bool,
+}
+
+impl VideoQosController {
+    const MAX_TIER: u8 = 3;
+    const IN_FLIGHT_SAFETY_TIMEOUT: Duration = Duration::from_millis(650);
+
+    pub fn new() -> Self {
+        Self {
+            in_flight: VecDeque::with_capacity(16),
+            peer_supports_ack: false,
+            h264_active: false,
+            baseline_rtt_ms: None,
+            latest_rtt_ms: 0.0,
+            consecutive_bad: 0,
+            consecutive_good: 0,
+            quality_tier: 0,
+            preset: StreamQualityPreset::Auto,
+            manual_max_height_px: None,
+            manual_bitrate_bps: None,
+            force_keyframe: true,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.in_flight.clear();
+        self.h264_active = false;
+        self.baseline_rtt_ms = None;
+        self.latest_rtt_ms = 0.0;
+        self.consecutive_bad = 0;
+        self.consecutive_good = 0;
+        self.quality_tier = 0;
+        self.force_keyframe = true;
+    }
+
+    pub fn set_h264_mode(&mut self, active: bool) {
+        self.h264_active = active;
+    }
+
+    fn max_in_flight_wan(&self) -> usize {
+        if self.h264_active {
+            match self.quality_tier {
+                0 | 1 => 16,
+                2 => 10,
+                _ => 6,
+            }
+        } else {
+            match self.quality_tier {
+                0 | 1 => 5,
+                2 => 4,
+                _ => 3,
+            }
+        }
+    }
+
+    pub fn apply_quality_preset(
+        &mut self,
+        preset: StreamQualityPreset,
+        max_height_px: Option<u32>,
+        bitrate_kbps: Option<u32>,
+    ) {
+        self.preset = preset;
+        self.manual_max_height_px = max_height_px.filter(|&h| h > 0);
+        self.manual_bitrate_bps = bitrate_kbps
+            .filter(|&k| k > 0)
+            .map(|k| k.saturating_mul(1000).clamp(250_000, 40_000_000));
+        self.quality_tier = match preset {
+            StreamQualityPreset::Ultra => 0,
+            StreamQualityPreset::Balanced => 1,
+            StreamQualityPreset::Smooth => 2,
+            StreamQualityPreset::Auto => self.quality_tier,
+        };
+        self.force_keyframe = true;
+    }
+
+    pub fn record_sent(&mut self, seq: u32, now: Instant) {
+        if self.in_flight.len() >= 16 {
+            self.in_flight.pop_front();
+        }
+        self.in_flight.push_back((seq, now));
+    }
+
+    pub fn on_ack(&mut self, ack: VideoFrameAck, now: Instant) {
+        self.peer_supports_ack = true;
+        if ack.requests_keyframe() {
+            self.force_keyframe = true;
+            // Clear stale in-flight entries so the requested IDR goes out immediately.
+            self.in_flight.clear();
+            return;
+        }
+        let mut matched_sent_at: Option<Instant> = None;
+        while let Some(&(front_seq, sent_at)) = self.in_flight.front() {
+            if front_seq <= ack.acked_seq {
+                self.in_flight.pop_front();
+                if front_seq == ack.acked_seq {
+                    matched_sent_at = Some(sent_at);
+                }
+            } else {
+                break;
+            }
+        }
+        let Some(sent_at) = matched_sent_at else {
+            return;
+        };
+        let rtt_ms = now.saturating_duration_since(sent_at).as_secs_f64() * 1000.0;
+        self.latest_rtt_ms = rtt_ms;
+        let baseline = match self.baseline_rtt_ms {
+            Some(prev) => {
+                if rtt_ms < prev {
+                    rtt_ms
+                } else {
+                    // Track gentle upward drift so network switches (Wi-Fi -> 4G) re-baseline naturally.
+                    prev + (rtt_ms - prev) * 0.02
+                }
+            }
+            None => rtt_ms,
+        };
+        self.baseline_rtt_ms = Some(baseline);
+        let queue_delay_ms = (rtt_ms - baseline).max(0.0);
+        // Judge congestion primarily by queueing delay above baseline RTT (not raw 4G cellular RTT)
+        // so normal 150-350ms LTE + relay links don't get stuck in 360p survival tier.
+        let congested = queue_delay_ms > 190.0 || rtt_ms > 850.0 || ack.render_delay_ms > 125;
+        let healthy = queue_delay_ms < 75.0 && rtt_ms < 550.0 && ack.render_delay_ms <= 55;
+
+        if congested {
+            self.consecutive_good = 0;
+            self.consecutive_bad = self.consecutive_bad.saturating_add(1);
+            if self.consecutive_bad >= 3 && self.quality_tier < Self::MAX_TIER {
+                self.quality_tier += 1;
+                self.consecutive_bad = 0;
+                self.force_keyframe = true;
+            }
+        } else if healthy {
+            self.consecutive_bad = 0;
+            self.consecutive_good = self.consecutive_good.saturating_add(1);
+            if self.consecutive_good >= 12 && self.quality_tier > 0 {
+                self.quality_tier -= 1;
+                self.consecutive_good = 0;
+                self.force_keyframe = true;
+            }
+        } else {
+            self.consecutive_bad = 0;
+        }
+    }
+
+    pub fn can_send(&self, now: Instant, is_lan_direct: bool) -> bool {
+        if is_lan_direct || !self.peer_supports_ack || self.force_keyframe {
+            return true;
+        }
+        if self.in_flight.len() < self.max_in_flight_wan() {
+            return true;
+        }
+        match self.in_flight.front() {
+            Some(&(_, oldest)) => now.saturating_duration_since(oldest) >= Self::IN_FLIGHT_SAFETY_TIMEOUT,
+            None => true,
+        }
+    }
+
+    pub fn has_pending_keyframe_request(&self) -> bool {
+        self.force_keyframe
+    }
+
+    pub fn take_force_keyframe(&mut self) -> bool {
+        let prev = self.force_keyframe;
+        self.force_keyframe = false;
+        prev
+    }
+
+    #[cfg(test)]
+    pub fn quality_tier(&self) -> u8 {
+        self.quality_tier
+    }
+
+    pub fn target_max_height(
+        &self,
+        base_max_h: u32,
+        is_first: bool,
+        is_wan_or_relay: bool,
+        is_h264: bool,
+    ) -> u32 {
+        let tier_cap = if is_h264 {
+            if !is_wan_or_relay {
+                match self.quality_tier {
+                    0 | 1 => 0, // Native LAN resolution (zero re-init / zero downscale)
+                    2 => 1080,
+                    _ => 720,
+                }
+            } else {
+                match self.quality_tier {
+                    0 => 1080, // 1080p short-edge -> 1920x1080 & 1080x2400 stay 1:1 native!
+                    1 => 900,
+                    2 => 720,
+                    _ => 540,
+                }
+            }
+        } else if is_first && is_wan_or_relay {
+            540
+        } else if is_wan_or_relay {
+            match self.quality_tier {
+                0 => 720,
+                1 => 540,
+                2 => 420,
+                _ => 360,
+            }
+        } else {
+            0
+        };
+
+        let preset_cap = match self.preset {
+            StreamQualityPreset::Ultra => {
+                if is_wan_or_relay {
+                    1440
+                } else {
+                    0
+                }
+            }
+            StreamQualityPreset::Balanced => 1080,
+            StreamQualityPreset::Smooth => 720,
+            StreamQualityPreset::Auto => tier_cap,
+        };
+        let eff_cap = self.manual_max_height_px.unwrap_or(preset_cap);
+
+        match (base_max_h, eff_cap) {
+            (0, c) => c,
+            (b, 0) => b,
+            (b, c) => b.min(c),
+        }
+    }
+
+    pub fn target_h264_bitrate_bps(&self, is_relay: bool, is_lan: bool) -> u32 {
+        if let Some(manual) = self.manual_bitrate_bps {
+            return manual;
+        }
+        match self.preset {
+            StreamQualityPreset::Ultra => {
+                return 20_000_000;
+            }
+            StreamQualityPreset::Balanced => {
+                return 10_000_000;
+            }
+            StreamQualityPreset::Smooth => {
+                return if is_lan && !is_relay {
+                    4_000_000
+                } else {
+                    3_000_000
+                };
+            }
+            StreamQualityPreset::Auto => {}
+        }
+        if is_lan && !is_relay {
+            match self.quality_tier {
+                0 => 16_000_000,
+                1 => 10_000_000,
+                2 => 6_000_000,
+                _ => 3_000_000,
+            }
+        } else {
+            match self.quality_tier {
+                0 => 10_000_000,
+                1 => 4_800_000,
+                2 => 3_200_000,
+                _ => 2_000_000,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct ZeroAuthHost;
+    impl RemoteHostBackend for ZeroAuthHost {
+        fn host_identity(&self) -> (String, String, String) {
+            ("zero".into(), "Zero".into(), "macos".into())
+        }
+        fn requires_pin(&self) -> bool {
+            false
+        }
+        fn verify_pin(&self, _pin: Option<&str>) -> bool {
+            true
+        }
+        fn staging_dir(&self) -> PathBuf {
+            std::env::temp_dir()
+        }
+        fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+            vec![]
+        }
+        fn start_target(&self, _: &str) -> Result<(), String> { Ok(()) }
+        fn stop_target(&self, _: &str) -> Result<(), String> { Ok(()) }
+        fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> { Ok("c".into()) }
+        fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> { Ok(vec![]) }
+        fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> { Ok("ok".into()) }
+        fn install_staged_package(&self, _: &str, _: &Path, _: bool) -> Result<(Option<String>, String), String> { Ok((None, "ok".into())) }
+        fn latest_frame_seq(&self, _: &str) -> Option<u32> { None }
+        fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> { None }
+        fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> { Ok(()) }
+    }
+
+    #[tokio::test]
+    async fn rejects_unauthenticated_loopback_host_without_account_or_pin() {
+        let (tx, rx) = watch::channel(false);
+        let port = spawn_krp_host_server("127.0.0.1:0", Arc::new(ZeroAuthHost), rx).unwrap();
+        let err = crate::client::KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"),
+            "Probe",
+            "macos",
+            None,
+            None,
+        )
+        .await
+        .err()
+        .expect("unauthenticated host even on loopback must be rejected");
+        assert!(err.contains("PIN") || err.contains("Cloud"), "unexpected err: {err}");
+        let _ = tx.send(true);
+    }
 
     #[test]
     fn downscales_wan_rgba_proportionally_and_skips_when_within_cap() {
@@ -798,5 +3010,437 @@ mod tests {
         let (w1, h1, scaled1) = downscale_rgba_if_needed(&buf, 16, 8, 4);
         assert_eq!((w1, h1), (8, 4));
         assert_eq!(scaled1.unwrap().len(), 8 * 4 * 4);
+
+        // Portrait VM/Phone (e.g. 8x16 or 1080x2400) must evaluate short edge so 1080p cap never crushes width!
+        let portrait = vec![0x55u8; 8 * 16 * 4];
+        let (pw0, ph0, pscaled0) = downscale_rgba_if_needed(&portrait, 8, 16, 8);
+        assert_eq!((pw0, ph0), (8, 16));
+        assert!(pscaled0.is_none());
+        let (pw1, ph1, pscaled1) = downscale_rgba_if_needed(&portrait, 8, 16, 4);
+        assert_eq!((pw1, ph1), (4, 8));
+        assert_eq!(pscaled1.unwrap().len(), 4 * 8 * 4);
+    }
+
+    #[test]
+    fn wan_rgb565_keyframe_and_delta_roundtrip_and_skip_unchanged() {
+        let mut frame1 = vec![0u8; 32 * 16 * 4];
+        for px in frame1.chunks_exact_mut(4) {
+            px.copy_from_slice(&[32, 160, 224, 255]);
+        }
+        let (pkt1, state1, unchanged1) = encode_wan_rgb565_packet(&frame1, 32, 16, 1, 0, 16, None);
+        assert!(!unchanged1);
+        assert_eq!(pkt1[1], VideoFrameCodec::ZlibRgb565 as u8);
+
+        let rx_state = Mutex::new(None);
+        let dec1 = crate::client::decode_video_packet_with_state(&pkt1, Some(&rx_state))
+            .expect("decode keyframe");
+        assert_eq!((dec1.width, dec1.height, dec1.seq), (32, 16, 1));
+        assert_eq!(dec1.rgba[0..4], [33, 162, 231, 255]);
+
+        // Identical frame skips network transfer completely
+        let (pkt_same, state2, unchanged2) =
+            encode_wan_rgb565_packet(&frame1, 32, 16, 2, 0, 16, state1);
+        assert!(unchanged2);
+        assert!(pkt_same.is_empty());
+
+        // Partial change produces tiny ZlibRgb565Delta and reconstructs accurately
+        let mut frame3 = frame1.clone();
+        frame3[0..4].copy_from_slice(&[248, 0, 0, 255]);
+        let (pkt3, _, unchanged3) = encode_wan_rgb565_packet(&frame3, 32, 16, 3, 0, 16, state2);
+        assert!(!unchanged3);
+        assert_eq!(pkt3[1], VideoFrameCodec::ZlibRgb565Delta as u8);
+        let dec3 = crate::client::decode_video_packet_with_state(&pkt3, Some(&rx_state))
+            .expect("decode delta");
+        assert_eq!((dec3.width, dec3.height, dec3.seq), (32, 16, 3));
+        assert_eq!(dec3.rgba[0..4], [255, 0, 0, 255]);
+        assert_eq!(dec3.rgba[4..8], [33, 162, 231, 255]);
+    }
+
+    #[test]
+    fn video_qos_bounds_inflight_and_adapts_tiers_with_hysteresis() {
+        let mut qos = VideoQosController::new();
+        let t0 = Instant::now();
+        assert!(qos.take_force_keyframe());
+        assert_eq!(qos.quality_tier(), 0);
+
+        // First healthy ACK establishes baseline ~30ms and enables in-flight gating
+        qos.record_sent(1, t0);
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 1,
+                flags: 0,
+                render_delay_ms: 4,
+            },
+            t0 + Duration::from_millis(30),
+        );
+        assert_eq!(qos.quality_tier(), 0);
+
+        // Pipelined WAN window allows 5 RGB565 frames (or 10 H.264 frames) in flight before gating
+        for seq in 2..=6 {
+            let t = t0 + Duration::from_millis(35 + u64::from(seq) * 5);
+            assert!(qos.can_send(t, false), "seq {seq} should fit inside pipelined WAN window");
+            qos.record_sent(seq, t);
+        }
+        assert!(!qos.can_send(t0 + Duration::from_millis(75), false));
+        // LAN direct remains unrestricted, and safety timeout unblocks lost ACKs
+        assert!(qos.can_send(t0 + Duration::from_millis(75), true));
+        assert!(qos.can_send(t0 + Duration::from_millis(750), false));
+
+        // Enable H.264 mode -> expands pipelined WAN window to 10 in-flight frames
+        qos.set_h264_mode(true);
+        assert!(qos.can_send(t0 + Duration::from_millis(75), false));
+
+        // Single jitter spike must NOT panic-drop quality tier
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 2,
+                flags: 0,
+                render_delay_ms: 5,
+            },
+            t0 + Duration::from_millis(45 + 320),
+        );
+        assert_eq!(qos.quality_tier(), 0);
+
+        // Three consecutive genuinely congested ACKs (queueing bloat > 140ms) step down tier and trigger IDR
+        for seq in 7..=9 {
+            let sent = t0 + Duration::from_millis(500 + u64::from(seq) * 20);
+            qos.record_sent(seq, sent);
+            qos.on_ack(
+                VideoFrameAck {
+                    acked_seq: seq,
+                    flags: 0,
+                    render_delay_ms: 10,
+                },
+                sent + Duration::from_millis(240),
+            );
+        }
+        assert_eq!(qos.quality_tier(), 1);
+        assert!(qos.take_force_keyframe());
+        assert!(qos.target_h264_bitrate_bps(true, false) < 5_000_000);
+
+        // Steady 4G cellular RTT (~220ms baseline, <30ms jitter) recovers tier cleanly instead of locking at 360p
+        let mut recovery_qos = VideoQosController::new();
+        assert!(recovery_qos.take_force_keyframe());
+        recovery_qos.set_h264_mode(true);
+        for i in 1..=3u32 {
+            let sent = t0 + Duration::from_millis(u64::from(i) * 30);
+            recovery_qos.record_sent(i, sent);
+            recovery_qos.on_ack(
+                VideoFrameAck {
+                    acked_seq: i,
+                    flags: 0,
+                    render_delay_ms: 150,
+                },
+                sent + Duration::from_millis(220),
+            );
+        }
+        assert_eq!(recovery_qos.quality_tier(), 1);
+        assert!(recovery_qos.take_force_keyframe());
+        for i in 4..=15u32 {
+            let sent = t0 + Duration::from_millis(300 + u64::from(i) * 30);
+            recovery_qos.record_sent(i, sent);
+            recovery_qos.on_ack(
+                VideoFrameAck {
+                    acked_seq: i,
+                    flags: 0,
+                    render_delay_ms: 12,
+                },
+                sent + Duration::from_millis(230),
+            );
+        }
+        assert_eq!(recovery_qos.quality_tier(), 0);
+
+        // Explicit keyframe request flag sets force_keyframe immediately
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 0,
+                flags: kuku_proto::VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
+                render_delay_ms: 0,
+            },
+            t0 + Duration::from_secs(2),
+        );
+        assert!(qos.take_force_keyframe());
+
+        // Manual quality presets adjust bitrate/height cleanly and trigger IDR
+        qos.apply_quality_preset(StreamQualityPreset::Ultra, None, None);
+        assert!(qos.take_force_keyframe());
+        assert_eq!(qos.target_h264_bitrate_bps(false, true), 20_000_000);
+        qos.apply_quality_preset(StreamQualityPreset::Smooth, None, None);
+        assert!(qos.take_force_keyframe());
+        assert_eq!(qos.target_max_height(0, false, true, true), 720);
+    }
+
+    #[tokio::test]
+    async fn full_control_protocol_cursor_quality_combo_gamepad_and_auto_clipboard() {
+        use kuku_proto::CursorShapeKind;
+        struct ControlMockBackend {
+            staging: PathBuf,
+            inputs: Mutex<Vec<KrpInputPacket>>,
+            combos: Mutex<Vec<String>>,
+            clipboard: Mutex<String>,
+            cursor: Mutex<CursorShapeSync>,
+        }
+        impl RemoteHostBackend for ControlMockBackend {
+            fn host_identity(&self) -> (String, String, String) {
+                ("ctl-host-1".into(), "Desktop Host".into(), "macos".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("654321")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(tid, proof, "654321"))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "display-0".into(),
+                    name: "Display 1".into(),
+                    status: "online".into(),
+                    resolution: (1920, 1080),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: kuku_proto::TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::MacOsDesktop,
+                        1,
+                        60,
+                    ),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _t: &str) -> Result<(), String> { Ok(()) }
+            fn stop_target(&self, _t: &str) -> Result<(), String> { Ok(()) }
+            fn clone_target(&self, _t: &str, _n: Option<&str>) -> Result<String, String> {
+                Err("unsupported".into())
+            }
+            fn list_apps(&self, _t: &str) -> Result<Vec<RemoteAppEntry>, String> { Ok(vec![]) }
+            fn launch_app(&self, _t: &str, _p: &str, _a: bool, _o: Option<&str>) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(&self, _t: &str, _p: &Path, _a: bool) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn get_clipboard(&self, _t: &str) -> Result<String, String> {
+                Ok(self.clipboard.lock().unwrap().clone())
+            }
+            fn set_clipboard(&self, _t: &str, text: &str) -> Result<(), String> {
+                *self.clipboard.lock().unwrap() = text.to_owned();
+                Ok(())
+            }
+            fn latest_frame_seq(&self, _t: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(&self, _t: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn latest_cursor_shape(&self, _t: &str) -> Option<CursorShapeSync> {
+                Some(*self.cursor.lock().unwrap())
+            }
+            fn send_key_combo(&self, _t: &str, combo: &str) -> Result<String, String> {
+                self.combos.lock().unwrap().push(combo.to_owned());
+                Ok(format!("combo:{combo}"))
+            }
+            fn dispatch_input(&self, _t: &str, packet: KrpInputPacket) -> Result<(), String> {
+                self.inputs.lock().unwrap().push(packet);
+                Ok(())
+            }
+        }
+
+        let staging = std::env::temp_dir().join(format!("kuku-ctl-test-{}", uuid::Uuid::new_v4().simple()));
+        let _ = fs::create_dir_all(&staging);
+        let backend = Arc::new(ControlMockBackend {
+            staging,
+            inputs: Mutex::new(Vec::new()),
+            combos: Mutex::new(Vec::new()),
+            clipboard: Mutex::new("initial".into()),
+            cursor: Mutex::new(CursorShapeSync {
+                shape: CursorShapeKind::Pointer,
+                visible: true,
+                hot_x: 2,
+                hot_y: 3,
+            }),
+        });
+        let (_tx, rx) = watch::channel(false);
+        let port = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&backend) as Arc<dyn RemoteHostBackend>,
+            rx,
+        )
+        .unwrap();
+
+        let cli = crate::KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"),
+            "Ctl-Client",
+            "windows",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .unwrap();
+
+        cli.subscribe_stream("display-0", 60).await.unwrap();
+        cli.set_stream_quality("display-0", StreamQualityPreset::Ultra, Some(60), None, None)
+            .await
+            .unwrap();
+        let combo_res = cli.send_key_combo("display-0", "alt_tab").await.unwrap();
+        assert_eq!(combo_res, "combo:alt_tab");
+        assert_eq!(backend.combos.lock().unwrap().as_slice(), ["alt_tab"]);
+
+        // Send pointer mouse (relative), wheel scroll, HID key with modifiers, and gamepad
+        cli.send_pointer_mouse(true, 0x01, 15, -8).unwrap();
+        cli.send_wheel_scroll(false, 0.0, -40.0).unwrap();
+        cli.send_hid_key_with_modifiers(0x06, true, 0x01).unwrap();
+        cli.send_gamepad(0x0001, 12_000, -8_000, 0, 0, 0, 65_535).unwrap();
+
+        // Wait for server to dispatch inputs & emit OP_CURSOR_SHAPE_SYNC
+        let mut cursor_synced = false;
+        for _ in 0..30 {
+            if cli.latest_cursor_shape().shape == CursorShapeKind::Pointer
+                && backend.inputs.lock().unwrap().len() >= 4
+            {
+                cursor_synced = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(cursor_synced, "cursor shape sync and all 4 binary input packets must arrive");
+
+        // Enable auto-clipboard push and mutate remote host clipboard
+        cli.set_auto_clipboard(true).await.unwrap();
+        *backend.clipboard.lock().unwrap() = "AutoPushed-From-Host".into();
+        let mut pushed_clip = None;
+        for _ in 0..25 {
+            if let Some((_, txt)) = cli.pushed_clipboard_since(0) {
+                pushed_clip = Some(txt);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(pushed_clip.as_deref(), Some("AutoPushed-From-Host"));
+    }
+
+    #[tokio::test]
+    async fn control_rpc_bypasses_video_rate_limiter_without_hol_blocking() {
+        // Connect host & controller via an in-memory local TCP pair acting as a relayed tunnel
+        // with a tight 80 kbps video rate limit and verify control RPCs finish in < 100ms
+        // even while heavy video frames are being paced!
+        struct HeavyFrameBackend {
+            staging: PathBuf,
+            seq: std::sync::atomic::AtomicU32,
+            frame: Arc<Vec<u8>>,
+        }
+        impl RemoteHostBackend for HeavyFrameBackend {
+            fn host_identity(&self) -> (String, String, String) {
+                ("hol-host".into(), "HOL Test".into(), "linux".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("112233")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(tid, proof, "112233"))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "vm-0".into(),
+                    name: "VM 0".into(),
+                    status: "running".into(),
+                    resolution: (640, 360),
+                    refresh_rate: 60,
+                    android_api: Some(34),
+                    capabilities: kuku_proto::TargetCapabilities::for_kukuvm_instance(false, 60),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> { Ok(()) }
+            fn stop_target(&self, _: &str) -> Result<(), String> { Ok(()) }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> { Err("no".into()) }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> { Ok(vec![]) }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> { Ok("ok".into()) }
+            fn install_staged_package(&self, _: &str, _: &Path, _: bool) -> Result<(Option<String>, String), String> { Ok((None, "ok".into())) }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                Some(self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
+            }
+            fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                let s = self.seq.load(std::sync::atomic::Ordering::Relaxed);
+                Some((640, 360, s, 0, Arc::clone(&self.frame)))
+            }
+            fn latest_h264_frame(
+                &self,
+                _: &str,
+                after_seq: u32,
+            ) -> Option<(u32, u32, u32, u16, bool, Arc<Vec<u8>>)> {
+                let next = after_seq + 1;
+                // 32 KiB fake H.264 access unit -> at 80 kbps (10 KB/s), limiter sleeps ~3.2 seconds!
+                Some((640, 360, next, 0, next == 1, Arc::new(vec![0xaa; 32 * 1024])))
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> { Ok(()) }
+        }
+
+        // Start a mini 1-session WS relay pipe on loopback
+        let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_port = relay_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (s1, _) = relay_listener.accept().await.unwrap();
+            let (_, ws1) = accept_ws_upgrade(s1).await.unwrap();
+            let (s2, _) = relay_listener.accept().await.unwrap();
+            let (_, ws2) = accept_ws_upgrade(s2).await.unwrap();
+            let (mut r1, mut w1) = tokio::io::split(ws1);
+            let (mut r2, mut w2) = tokio::io::split(ws2);
+            let a = tokio::io::copy(&mut r1, &mut w2);
+            let b = tokio::io::copy(&mut r2, &mut w1);
+            let _ = tokio::join!(a, b);
+        });
+
+        let staging = std::env::temp_dir().join(format!("kuku-hol-test-{}", uuid::Uuid::new_v4().simple()));
+        let _ = fs::create_dir_all(&staging);
+        let backend: Arc<dyn RemoteHostBackend> = Arc::new(HeavyFrameBackend {
+            staging,
+            seq: std::sync::atomic::AtomicU32::new(0),
+            frame: Arc::new(vec![128u8; 640 * 360 * 4]),
+        });
+        let mut narrow_policy = EntitlementPolicy::pioneer_free();
+        narrow_policy.relay_rate_limit_kbps = 80; // 10 KB/s -> 32KB frame triggers multi-second video pacing!
+
+        let relay_url = format!("ws://127.0.0.1:{relay_port}/relay");
+        let host_url = relay_url.clone();
+        tokio::spawn(async move {
+            let _ = connect_host_to_relay_ws(&host_url, backend, Some(narrow_policy)).await;
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let cli = crate::KrpRemoteClient::connect_via_relay(
+            &relay_url,
+            "HOL-Client",
+            "macos",
+            Some("112233".into()),
+            None,
+        )
+        .await
+        .unwrap();
+
+        cli.subscribe_stream_with_codecs("vm-0", 60, vec![VideoFrameCodec::H264AnnexB])
+            .await
+            .unwrap();
+        // Give host a moment to queue the 32KB frame into the 80kbps video rate limiter
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let t0 = Instant::now();
+        let targets = cli.refresh_targets().await.unwrap();
+        let rpc_elapsed = t0.elapsed();
+        assert_eq!(targets.len(), 1);
+        assert!(
+            rpc_elapsed < Duration::from_millis(400),
+            "control RPC was head-of-line blocked by video rate limiter: took {rpc_elapsed:?}"
+        );
     }
 }

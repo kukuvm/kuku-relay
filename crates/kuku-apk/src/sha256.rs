@@ -161,3 +161,19 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hasher.update(bytes);
     hasher.finalize_hex()
 }
+
+/// Computes the lowercase hex SHA-256 digest by streaming a file in 256 KiB chunks.
+pub fn sha256_file_hex(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize_hex())
+}
