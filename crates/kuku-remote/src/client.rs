@@ -975,9 +975,9 @@ impl KrpRemoteClient {
                                                 cli_udp
                                                     .pending_ack_flags
                                                     .fetch_or(VIDEO_ACK_FLAG_UDP_LOSS_HINT, Ordering::Relaxed);
-                                                if last_pli_at.elapsed() >= Duration::from_millis(600) {
+                                                if last_pli_at.elapsed() >= Duration::from_millis(450) {
                                                     last_pli_at = Instant::now();
-                                                    let _ = cli_udp.request_keyframe();
+                                                    let _ = cli_udp.request_keyframe_with_loss_hint();
                                                 }
                                             }
                                             if let Some(full_pkt) = outcome.completed_frame {
@@ -1009,9 +1009,126 @@ impl KrpRemoteClient {
 
         let client_reader = Arc::clone(&client);
         let high_tx_reader = high_tx.clone();
-        let dead_tx_r = dead_tx;
+        let dead_tx_r = dead_tx.clone();
         let mut dead_rx_r = dead_rx_r;
         let last_rx_r = Arc::clone(&last_rx_ms);
+
+        // Dual-channel relay media stream: pair `/v1/relay/{sid}__media` in parallel so downstream
+        // video frames arrive on a dedicated 2 MiB-buffered TCP socket while the primary WebSocket
+        // carries 100% mouse/keyboard/touch/RPC control traffic with zero head-of-line delay!
+        if via_relay {
+            if let (Some(media_url), Some(tid)) =
+                (crate::e2ee::derive_media_relay_ws_url(endpoint), e2ee_tid)
+            {
+                if let Ok((cbind, expected_hbind, _, mut media_rx_cipher)) =
+                    crate::e2ee::derive_media_channel_ciphers(&tid)
+                {
+                    let cli_media = Arc::clone(&client);
+                    let mut dead_rx_media = dead_tx.subscribe();
+                    let last_rx_media = Arc::clone(&last_rx_ms);
+                    tokio::spawn(async move {
+                        let Ok(Ok((m_stream, mut m_rx_buf))) = tokio::time::timeout(
+                            Duration::from_secs(6),
+                            client_ws_connect(&media_url, "/krp"),
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        let (mut m_reader, mut m_writer) = tokio::io::split(m_stream);
+                        if write_ws_frame(&mut m_writer, 0x2, &cbind, true)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let mut m_frag: Option<(u8, Vec<u8>)> = None;
+                        let mut m_chunk = vec![0u8; 65_536];
+                        let verified = tokio::time::timeout(Duration::from_secs(8), async {
+                            loop {
+                                while let Ok(Some(f)) =
+                                    try_pop_ws_frame_stateful(&mut m_rx_buf, &mut m_frag)
+                                {
+                                    match f {
+                                        WsFrame::Binary(b) => {
+                                            return crate::e2ee::constant_time_eq_34(
+                                                &b,
+                                                &expected_hbind,
+                                            );
+                                        }
+                                        WsFrame::Ping(p) => {
+                                            let _ =
+                                                write_ws_frame(&mut m_writer, 0xA, &p, true).await;
+                                        }
+                                        WsFrame::Close => return false,
+                                        _ => {}
+                                    }
+                                }
+                                let Ok(n) = m_reader.read(&mut m_chunk).await else {
+                                    return false;
+                                };
+                                if n == 0 {
+                                    return false;
+                                }
+                                m_rx_buf.extend_from_slice(&m_chunk[..n]);
+                            }
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if !verified {
+                            return;
+                        }
+
+                        loop {
+                            while let Ok(Some(raw_f)) =
+                                try_pop_ws_frame_stateful(&mut m_rx_buf, &mut m_frag)
+                            {
+                                last_rx_media.store(
+                                    session_started_at.elapsed().as_millis() as u64,
+                                    Ordering::Relaxed,
+                                );
+                                match raw_f {
+                                    WsFrame::Close => return,
+                                    WsFrame::Ping(p) => {
+                                        let _ =
+                                            write_ws_frame(&mut m_writer, 0xA, &p, true).await;
+                                    }
+                                    WsFrame::Binary(sealed) => {
+                                        let Ok((inner_op, plain)) = media_rx_cipher.open(&sealed)
+                                        else {
+                                            return;
+                                        };
+                                        if inner_op == crate::e2ee::E2EE_INNER_BINARY
+                                            && plain.first() == Some(&OP_VIDEO_FRAME)
+                                        {
+                                            ingest_inbound_video_packet(&cli_media, &plain);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = dead_rx_media.changed() => {
+                                    if *dead_rx_media.borrow() {
+                                        let _ = write_ws_frame(&mut m_writer, 0x8, &[], true).await;
+                                        break;
+                                    }
+                                }
+                                r = m_reader.read(&mut m_chunk) => {
+                                    match r {
+                                        Ok(n) if n > 0 => {
+                                            m_rx_buf.extend_from_slice(&m_chunk[..n]);
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
         tokio::spawn(async move {
             loop {
                 while let Ok(Some(raw_ws_frame)) = try_pop_ws_frame_stateful(&mut rx_buf, &mut rx_frag) {
@@ -1421,12 +1538,20 @@ impl KrpRemoteClient {
     /// Sends a compact 8-byte `OP_VIDEO_ACK` with `VIDEO_ACK_FLAG_REQUEST_KEYFRAME` so the host
     /// emits a fresh IDR/keyframe immediately (zero RPC latency).
     pub fn request_keyframe(&self) -> Result<(), String> {
+        self.request_keyframe_with_flags(0)
+    }
+
+    pub fn request_keyframe_with_loss_hint(&self) -> Result<(), String> {
+        self.request_keyframe_with_flags(VIDEO_ACK_FLAG_UDP_LOSS_HINT)
+    }
+
+    fn request_keyframe_with_flags(&self, extra_flags: u8) -> Result<(), String> {
         if !self.is_connected() {
             return Err("remote peer disconnected".into());
         }
         let ack = VideoFrameAck {
             acked_seq: 0,
-            flags: VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
+            flags: VIDEO_ACK_FLAG_REQUEST_KEYFRAME | extra_flags,
             render_delay_ms: 0,
             ..Default::default()
         };
@@ -2020,6 +2145,7 @@ fn bind_connected_client_udp_socket(
         ([0, 0, 0, 0], 0).into()
     };
     let std_udp = std::net::UdpSocket::bind(bind_any).ok()?;
+    crate::udp_fast::tune_udp_socket_buffers(&std_udp);
     let _ = std_udp.set_nonblocking(true);
     std_udp.connect(peer_sock).ok()?;
     if let Ok(handle) = tokio::runtime::Handle::try_current() {

@@ -639,6 +639,7 @@ async fn handle_krp_connection(
         Some(shutdown_rx),
         None,
         udp_mux,
+        None,
     )
     .await
 }
@@ -677,6 +678,7 @@ pub async fn connect_host_to_relay_ws_with_paired_notify(
         None,
         on_paired,
         relay_udp_mux,
+        Some(relay_ws_url.to_owned()),
     )
     .await
     .map_err(|e| format!("relay KRP session ended: {e}"))
@@ -689,6 +691,13 @@ enum ServerCtrlOutbound {
     },
     AttachUdp {
         handle: Arc<crate::udp_fast::HostUdpSessionHandle>,
+    },
+    AttachMediaWs {
+        writer: tokio::io::WriteHalf<WsStream>,
+        tx_cipher: crate::e2ee::KrpE2eeHalfCipher,
+    },
+    DemoteUdpVideo {
+        duration: Duration,
     },
     Text(String),
     Binary(Vec<u8>),
@@ -747,6 +756,7 @@ async fn serve_krp_ws_stream(
     shutdown_rx: Option<watch::Receiver<bool>>,
     mut on_paired: Option<tokio::sync::oneshot::Sender<()>>,
     udp_mux: Option<Arc<crate::udp_fast::HostUdpMux>>,
+    relay_ws_url_opt: Option<String>,
 ) -> std::io::Result<()> {
     let (mut reader, mut writer) = tokio::io::split(raw_stream);
     let mut chunk = [0u8; 32 * 1024];
@@ -789,6 +799,7 @@ async fn serve_krp_ws_stream(
     let mut cadence = AdaptiveFrameCadence::new(Instant::now());
     let mut last_telemetry_at = Instant::now();
     let mut udp_inbound_rx: Option<mpsc::UnboundedReceiver<Vec<u8>>> = None;
+    let mut udp_loss_pli_window: (Instant, u8) = (Instant::now(), 0);
     let mut last_sent_cursor: Option<CursorShapeSync> = None;
     let mut auto_clipboard_enabled = false;
     let last_pushed_clipboard = Arc::new(Mutex::new(String::new()));
@@ -818,6 +829,11 @@ async fn serve_krp_ws_stream(
         let mut limiter = relay_limiter;
         let mut active_tx_cipher: Option<crate::e2ee::KrpE2eeHalfCipher> = None;
         let mut active_udp_handle: Option<Arc<crate::udp_fast::HostUdpSessionHandle>> = None;
+        let mut active_media_ws: Option<(
+            tokio::io::WriteHalf<WsStream>,
+            crate::e2ee::KrpE2eeHalfCipher,
+        )> = None;
+        let mut udp_video_demoted_until: Option<Instant> = None;
         let mut pending_video: Option<ServerVideoOutbound> = None;
         let mut video_ready_at = tokio::time::Instant::now();
         loop {
@@ -857,7 +873,19 @@ async fn serve_krp_ws_stream(
                 WriterAction::Ctrl(ServerCtrlOutbound::AttachUdp { handle }) => {
                     active_udp_handle = Some(handle);
                 }
+                WriterAction::Ctrl(ServerCtrlOutbound::AttachMediaWs {
+                    writer: m_writer,
+                    tx_cipher: m_cipher,
+                }) => {
+                    active_media_ws = Some((m_writer, m_cipher));
+                }
+                WriterAction::Ctrl(ServerCtrlOutbound::DemoteUdpVideo { duration }) => {
+                    udp_video_demoted_until = Some(Instant::now() + duration);
+                }
                 WriterAction::Ctrl(ServerCtrlOutbound::Close) => {
+                    if let Some((mut mw, _)) = active_media_ws.take() {
+                        let _ = write_ws_frame(&mut mw, 0x8, &[], mask_outbound).await;
+                    }
                     let _ = write_ws_frame(&mut writer, 0x8, &[], mask_outbound).await;
                     break;
                 }
@@ -906,8 +934,9 @@ async fn serve_krp_ws_stream(
                     }
                     let pkt_len = v.payload.len();
                     let t_send = Instant::now();
+                    let udp_video_ok = udp_video_demoted_until.is_none_or(|until| t_send >= until);
                     let sent_over_udp = match active_udp_handle {
-                        Some(ref uh) if uh.is_active() => {
+                        Some(ref uh) if udp_video_ok && uh.is_active() => {
                             if v.target_bps > 0 {
                                 uh.update_rtx_bitrate_bps(v.target_bps);
                             }
@@ -916,7 +945,27 @@ async fn serve_krp_ws_stream(
                         }
                         _ => false,
                     };
+                    let mut sent_over_media_ws = false;
                     if !sent_over_udp {
+                        if let Some((ref mut m_writer, ref mut m_cipher)) = active_media_ws {
+                            match m_cipher.seal(crate::e2ee::E2EE_INNER_BINARY, &v.payload) {
+                                Ok(sealed) => {
+                                    if write_ws_frame(m_writer, 0x2, &sealed, mask_outbound)
+                                        .await
+                                        .is_ok()
+                                    {
+                                        sent_over_media_ws = true;
+                                    } else {
+                                        active_media_ws = None;
+                                    }
+                                }
+                                Err(_) => {
+                                    active_media_ws = None;
+                                }
+                            }
+                        }
+                    }
+                    if !sent_over_udp && !sent_over_media_ws {
                         let send_res = if let Some(ref mut cipher) = active_tx_cipher {
                             match cipher.seal(crate::e2ee::E2EE_INNER_BINARY, &v.payload) {
                                 Ok(sealed) => write_ws_frame(&mut writer, 0x2, &sealed, mask_outbound).await,
@@ -935,8 +984,10 @@ async fn serve_krp_ws_stream(
                     if let Some(v) = pending_video.take() {
                         let pkt_len = v.payload.len();
                         let t_send = Instant::now();
+                        let udp_video_ok =
+                            udp_video_demoted_until.is_none_or(|until| t_send >= until);
                         let sent_over_udp = match active_udp_handle {
-                            Some(ref uh) if uh.is_active() => {
+                            Some(ref uh) if udp_video_ok && uh.is_active() => {
                                 if v.target_bps > 0 {
                                     uh.update_rtx_bitrate_bps(v.target_bps);
                                 }
@@ -945,7 +996,27 @@ async fn serve_krp_ws_stream(
                             }
                             _ => false,
                         };
+                        let mut sent_over_media_ws = false;
                         if !sent_over_udp {
+                            if let Some((ref mut m_writer, ref mut m_cipher)) = active_media_ws {
+                                match m_cipher.seal(crate::e2ee::E2EE_INNER_BINARY, &v.payload) {
+                                    Ok(sealed) => {
+                                        if write_ws_frame(m_writer, 0x2, &sealed, mask_outbound)
+                                            .await
+                                            .is_ok()
+                                        {
+                                            sent_over_media_ws = true;
+                                        } else {
+                                            active_media_ws = None;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        active_media_ws = None;
+                                    }
+                                }
+                            }
+                        }
+                        if !sent_over_udp && !sent_over_media_ws {
                             let send_res = if let Some(ref mut cipher) = active_tx_cipher {
                                 match cipher.seal(crate::e2ee::E2EE_INNER_BINARY, &v.payload) {
                                     Ok(sealed) => write_ws_frame(&mut writer, 0x2, &sealed, mask_outbound).await,
@@ -994,7 +1065,23 @@ async fn serve_krp_ws_stream(
                 if authenticated {
                     if bin.first() == Some(&OP_VIDEO_ACK) {
                         if let Ok(ack) = VideoFrameAck::decode(&bin) {
-                            qos.on_ack(ack, Instant::now());
+                            let now_ack = Instant::now();
+                            if ack.requests_keyframe() && ack.has_udp_loss_hint() {
+                                if now_ack.saturating_duration_since(udp_loss_pli_window.0)
+                                    <= Duration::from_millis(3500)
+                                {
+                                    udp_loss_pli_window.1 = udp_loss_pli_window.1.saturating_add(1);
+                                } else {
+                                    udp_loss_pli_window = (now_ack, 1);
+                                }
+                                if udp_loss_pli_window.1 >= 2 {
+                                    udp_loss_pli_window.1 = 0;
+                                    let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
+                                        duration: Duration::from_secs(8),
+                                    });
+                                }
+                            }
+                            qos.on_ack(ack, now_ack);
                         }
                     } else if let Some(ref tid) = subscribed_target {
                         if let Ok(pkt) = KrpInputPacket::decode(&bin) {
@@ -1107,7 +1194,24 @@ async fn serve_krp_ws_stream(
                     if authenticated {
                         if bin.first() == Some(&OP_VIDEO_ACK) {
                             if let Ok(ack) = VideoFrameAck::decode(&bin) {
-                                qos.on_ack(ack, Instant::now());
+                                let now_ack = Instant::now();
+                                if ack.requests_keyframe() && ack.has_udp_loss_hint() {
+                                    if now_ack.saturating_duration_since(udp_loss_pli_window.0)
+                                        <= Duration::from_millis(3500)
+                                    {
+                                        udp_loss_pli_window.1 =
+                                            udp_loss_pli_window.1.saturating_add(1);
+                                    } else {
+                                        udp_loss_pli_window = (now_ack, 1);
+                                    }
+                                    if udp_loss_pli_window.1 >= 2 {
+                                        udp_loss_pli_window.1 = 0;
+                                        let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
+                                            duration: Duration::from_secs(8),
+                                        });
+                                    }
+                                }
+                                qos.on_ack(ack, now_ack);
                             }
                         } else if let Some(ref tid) = subscribed_target {
                             if let Ok(pkt) = KrpInputPacket::decode(&bin) {
@@ -1210,6 +1314,95 @@ async fn serve_krp_ws_stream(
                                         *udp_port = Some(advertised_port);
                                         *udp_key_hex = Some(ukey_hex.clone());
                                     }
+                                }
+                            }
+                        }
+                        // Dual-channel relay media stream: open a dedicated second `/v1/relay/{sid}__media`
+                        // TCP WebSocket cryptographically bound to `e2ee_transcript_id` so video frames
+                        // never share a TCP send buffer with mouse/keyboard/touch control packets!
+                        if let (Some(primary_relay_url), Some(tid)) =
+                            (&relay_ws_url_opt, e2ee_transcript_id)
+                        {
+                            if let Some(media_url) =
+                                crate::e2ee::derive_media_relay_ws_url(primary_relay_url)
+                            {
+                                if let Ok((expected_cbind, hbind, host_media_tx, _)) =
+                                    crate::e2ee::derive_media_channel_ciphers(&tid)
+                                {
+                                    let media_ctrl_tx = ctrl_tx.clone();
+                                    tokio::spawn(async move {
+                                        let Ok(Ok((m_stream, mut m_rx_buf))) = tokio::time::timeout(
+                                            Duration::from_secs(6),
+                                            client_ws_connect(&media_url, "/"),
+                                        )
+                                        .await
+                                        else {
+                                            return;
+                                        };
+                                        let (mut m_reader, mut m_writer) = tokio::io::split(m_stream);
+                                        if write_ws_frame(&mut m_writer, 0x2, &hbind, true)
+                                            .await
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                        let mut m_frag: Option<(u8, Vec<u8>)> = None;
+                                        let mut m_chunk = [0u8; 2048];
+                                        let verified = tokio::time::timeout(
+                                            Duration::from_secs(8),
+                                            async {
+                                                loop {
+                                                    while let Ok(Some(f)) =
+                                                        try_pop_ws_frame_stateful(&mut m_rx_buf, &mut m_frag)
+                                                    {
+                                                        match f {
+                                                            WsFrame::Binary(b) => {
+                                                                return crate::e2ee::constant_time_eq_34(
+                                                                    &b,
+                                                                    &expected_cbind,
+                                                                );
+                                                            }
+                                                            WsFrame::Ping(p) => {
+                                                                let _ = write_ws_frame(
+                                                                    &mut m_writer,
+                                                                    0xA,
+                                                                    &p,
+                                                                    true,
+                                                                )
+                                                                .await;
+                                                            }
+                                                            WsFrame::Close => return false,
+                                                            _ => {}
+                                                        }
+                                                    }
+                                                    let Ok(n) = m_reader.read(&mut m_chunk).await else {
+                                                        return false;
+                                                    };
+                                                    if n == 0 {
+                                                        return false;
+                                                    }
+                                                    m_rx_buf.extend_from_slice(&m_chunk[..n]);
+                                                }
+                                            },
+                                        )
+                                        .await
+                                        .unwrap_or(false);
+                                        if !verified {
+                                            return;
+                                        }
+                                        tokio::spawn(async move {
+                                            let mut drain = [0u8; 1024];
+                                            while let Ok(n) = m_reader.read(&mut drain).await {
+                                                if n == 0 {
+                                                    break;
+                                                }
+                                            }
+                                        });
+                                        let _ = media_ctrl_tx.send(ServerCtrlOutbound::AttachMediaWs {
+                                            writer: m_writer,
+                                            tx_cipher: host_media_tx,
+                                        });
+                                    });
                                 }
                             }
                         }
@@ -1874,6 +2067,7 @@ async fn handle_rpc_text(
         .unwrap_or_else(|| backend.entitlement_policy());
 
     if let KrpRpcRequest::Hello {
+        client_id,
         client_name,
         client_platform,
         security_pin,
@@ -1883,6 +2077,16 @@ async fn handle_rpc_text(
         ..
     } = &req
     {
+        let (self_host_id, _, _) = backend.host_identity();
+        if !client_id.trim().is_empty() && client_id.trim() == self_host_id {
+            return (
+                vec![KrpRpcMessage::Error {
+                    code: "self_connection_forbidden".into(),
+                    message: "不能远程连接本机自身（已自动拦截自连死循环）".into(),
+                }],
+                true,
+            );
+        }
         if let Err((err_code, err_msg)) = backend.check_connection_allowed() {
             return (
                 vec![KrpRpcMessage::Error {
