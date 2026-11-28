@@ -350,6 +350,8 @@ mod macos_vt {
     unsafe extern "C" {
         static kVTCompressionPropertyKey_RealTime: CFStringRef;
         static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
+        static kVTCompressionPropertyKey_MaxFrameDelayCount: CFStringRef;
+        static kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: CFStringRef;
         static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
         static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
         static kVTCompressionPropertyKey_DataRateLimits: CFStringRef;
@@ -730,6 +732,12 @@ mod macos_vt {
                     kVTCompressionPropertyKey_AllowFrameReordering,
                     kCFBooleanFalse,
                 );
+                let _ = VTSessionSetProperty(
+                    self.session as VTSessionRef,
+                    kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                    kCFBooleanTrue,
+                );
+                self.set_cf_int32(kVTCompressionPropertyKey_MaxFrameDelayCount, 0);
                 if !self.is_hevc {
                     // Use CABAC High Profile (`8x8` transform) with zero B-frames (`AllowFrameReordering = false`)
                     // for ~40% sharper Android game/UI text at equal bitrate and 0ms decode reorder latency.

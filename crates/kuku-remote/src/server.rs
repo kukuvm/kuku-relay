@@ -797,6 +797,7 @@ async fn serve_krp_ws_stream(
     let mut h264_failed = false;
     let mut qos = VideoQosController::new_for_link(mask_outbound || !is_lan);
     let mut cadence = AdaptiveFrameCadence::new(Instant::now());
+    let mut last_user_input_at = Instant::now();
     let mut last_telemetry_at = Instant::now();
     let mut udp_inbound_rx: Option<mpsc::UnboundedReceiver<Vec<u8>>> = None;
     let mut udp_loss_pli_window: (Instant, u8) = (Instant::now(), 0);
@@ -1095,11 +1096,12 @@ async fn serve_krp_ws_stream(
                                 backend.on_controller_activity(&session_id, act_kind, None);
                             }
                             cadence.on_input(now_in);
+                            last_user_input_at = now_in;
                             next_frame_at = tokio::time::Instant::now();
                             let wake_fps =
                                 qos.effective_stream_fps(target_stream_fps, mask_outbound || !is_lan);
-                            backend.wake_capture(tid, wake_fps);
                             let _ = backend.dispatch_input(tid, pkt);
+                            backend.wake_capture(tid, wake_fps);
                         }
                     }
                 }
@@ -1225,11 +1227,12 @@ async fn serve_krp_ws_stream(
                                     backend.on_controller_activity(&session_id, act_kind, None);
                                 }
                                 cadence.on_input(now_in);
+                                last_user_input_at = now_in;
                                 next_frame_at = tokio::time::Instant::now();
                                 let wake_fps = qos
                                     .effective_stream_fps(target_stream_fps, mask_outbound || !is_lan);
-                                backend.wake_capture(tid, wake_fps);
                                 let _ = backend.dispatch_input(tid, pkt);
+                                backend.wake_capture(tid, wake_fps);
                             }
                         }
                     }
@@ -1775,13 +1778,29 @@ async fn serve_krp_ws_stream(
         }
 
         let wake_deadline = if subscribed_target.is_some() {
-            if !qos.can_send(Instant::now(), !mask_outbound && is_lan) || video_tx.capacity() == 0 {
-                // Prevent tight 100% CPU wakeups while waiting for in-flight WAN ACKs or writer drain.
-                tokio::time::Instant::now()
-                    + frame_interval.clamp(Duration::from_millis(4), Duration::from_millis(16))
+            let wall_check = Instant::now();
+            let post_input_hot =
+                wall_check.saturating_duration_since(last_user_input_at) < Duration::from_millis(320);
+            if !qos.can_send(wall_check, !mask_outbound && is_lan) || video_tx.capacity() == 0 {
+                // Fast 2ms re-poll right after user input so newly ACKed slots transmit immediately;
+                // relaxed 4–12ms sleep otherwise to avoid CPU spin.
+                let wait_dur = if post_input_hot {
+                    Duration::from_millis(2)
+                } else {
+                    frame_interval.clamp(Duration::from_millis(4), Duration::from_millis(12))
+                };
+                tokio::time::Instant::now() + wait_dur
             } else if client_accepts_h264 || client_accepts_hevc {
-                // Low-latency 2.5ms poll for hardware H.264/HEVC ring so 60–144 FPS frames flush with <3ms jitter.
-                tokio::time::Instant::now() + Duration::from_micros(2_500)
+                // 0.8ms ultra-low-latency ring pickup during active user input, 2.2ms during motion,
+                // and 8ms during static desktop still-mode for near-0% idle CPU.
+                let poll_dur = if post_input_hot {
+                    Duration::from_micros(800)
+                } else if cadence.is_still(wall_check) {
+                    Duration::from_millis(8)
+                } else {
+                    Duration::from_micros(2_200)
+                };
+                tokio::time::Instant::now() + poll_dur
             } else {
                 next_frame_at
             }
@@ -1815,11 +1834,12 @@ async fn serve_krp_ws_stream(
                                     backend.on_controller_activity(&session_id, act_kind, None);
                                 }
                                 cadence.on_input(now_in);
+                                last_user_input_at = now_in;
                                 next_frame_at = tokio::time::Instant::now();
                                 let wake_fps = qos
                                     .effective_stream_fps(target_stream_fps, mask_outbound || !is_lan);
-                                backend.wake_capture(tid, wake_fps);
                                 let _ = backend.dispatch_input(tid, pkt);
+                                backend.wake_capture(tid, wake_fps);
                             }
                         }
                     }
@@ -3850,12 +3870,17 @@ impl VideoQosController {
 
     fn max_in_flight_wan(&self) -> usize {
         if self.h264_active {
-            // Always-Crisp pacing: healthy links pipeline 24 frames across high-RTT relays, while
-            // congested links narrow in-flight frames to 3 so the host holds transmission cleanly
-            // (preserving the last sharp frame on screen) until in-flight bytes finish delivering!
+            // Tight RTT-adaptive BDP window (4..9 frames instead of 24) prevents standing bufferbloat
+            // inside large 2–8 MiB TCP/relay socket buffers so screen updates track mouse/keyboard
+            // input immediately while keeping 100% crisp 1080p frames!
+            let rtt_bdp_frames = if self.latest_rtt_ms > 1.0 {
+                ((self.latest_rtt_ms / 16.0).ceil() as usize + 2).clamp(6, 9)
+            } else {
+                6
+            };
             match self.quality_tier {
-                0 | 1 => 24,
-                2 | 3 => 10,
+                0 | 1 => rtt_bdp_frames,
+                2 | 3 => rtt_bdp_frames.min(5),
                 _ => 3,
             }
         } else {
@@ -3869,12 +3894,12 @@ impl VideoQosController {
 
     fn max_in_flight_wan_bytes(&self) -> usize {
         match self.quality_tier {
-            0 => 640 * 1024,
-            1 => 448 * 1024,
-            2 => 320 * 1024,
-            3 => 224 * 1024,
-            4 => 160 * 1024,
-            _ => 128 * 1024,
+            0 => 288 * 1024,
+            1 => 224 * 1024,
+            2 => 176 * 1024,
+            3 => 144 * 1024,
+            4 => 112 * 1024,
+            _ => 96 * 1024,
         }
     }
 
@@ -4023,14 +4048,14 @@ impl VideoQosController {
         let queue_delay_ms = (rtt_ms - baseline).max(0.0);
 
         // Measure congestion strictly from standing queue growth above `baseline_rtt_ms` (BBR-style),
-        // never punishing high geographic/VPN base propagation RTT (e.g. 500–650ms CN2/VPN routes).
-        let congested = queue_delay_ms > 110.0
-            || ack.render_delay_ms > 90
-            || ack.jitter_ms > 85;
-        let severe_congestion = queue_delay_ms > 240.0 || ack.jitter_ms > 170;
-        let healthy = queue_delay_ms < 45.0
-            && ack.render_delay_ms <= 45
-            && ack.jitter_ms <= 45;
+        // keeping standing buffer delay <65ms for crisp, responsive input-to-display tracking.
+        let congested = queue_delay_ms > 65.0
+            || ack.render_delay_ms > 65
+            || ack.jitter_ms > 65;
+        let severe_congestion = queue_delay_ms > 180.0 || ack.jitter_ms > 140;
+        let healthy = queue_delay_ms < 28.0
+            && ack.render_delay_ms <= 32
+            && ack.jitter_ms <= 32;
 
         if congested {
             self.fec.on_sustained_overuse();

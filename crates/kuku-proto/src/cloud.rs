@@ -31,23 +31,33 @@ pub fn validate_self_hosted_access_key(raw: Option<&str>) -> Result<String, Stri
     Ok(clean.to_owned())
 }
 
-/// Parses `"v1.2.3"` or `"1.2.3-rc1"` into `(major, minor, patch)`.
+/// Parses `"v1.2.3"`, `"1.2.3-rc1"`, or 4-part `"0.1.8.0009"` into `(major, minor, patch)`.
 pub fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
+    let (maj, min, pat, _) = parse_version_quad(raw)?;
+    Some((maj, min, pat))
+}
+
+/// Parses 3-part SemVer (`"0.1.8"`) or 4-part KuKu build version (`"0.1.8.0009"`) into `(major, minor, patch, build)`.
+pub fn parse_version_quad(raw: &str) -> Option<(u32, u32, u32, u32)> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
     let core = trimmed.split(['-', '+']).next()?.trim();
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u32>().ok()?;
     let minor = parts.next()?.parse::<u32>().ok()?;
     let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    let build = match parts.next() {
+        Some(b) => b.parse::<u32>().ok()?,
+        None => 0,
+    };
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+    Some((major, minor, patch, build))
 }
 
-/// Returns `true` iff `candidate` is strictly newer than `current` (anti-downgrade gate).
+/// Returns `true` iff `candidate` is strictly newer than `current` (supports both `X.Y.Z` and `X.Y.Z.BBBB`).
 pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
-    match (parse_semver_triple(candidate), parse_semver_triple(current)) {
+    match (parse_version_quad(candidate), parse_version_quad(current)) {
         (Some(cand), Some(cur)) => cand > cur,
         _ => false,
     }
