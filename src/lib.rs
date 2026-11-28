@@ -623,7 +623,7 @@ fn apply_heartbeat_directives(state: &Arc<RelayState>, upd: CloudHeartbeatResp) 
     }
 }
 
-/// Binds a high-concurrency TCP listener with `SO_REUSEADDR`, `TCP_NODELAY`, `1 MiB` buffers, and backlog 4096.
+/// Binds a high-concurrency TCP listener with `SO_REUSEADDR`, `TCP_NODELAY`, `4 MiB` buffers, and backlog 4096.
 pub fn bind_tuned_tcp_listener(bind_addr: &str) -> std::io::Result<tokio::net::TcpListener> {
     let addr: SocketAddr = bind_addr.parse().map_err(|e| {
         std::io::Error::new(
@@ -639,8 +639,8 @@ pub fn bind_tuned_tcp_listener(bind_addr: &str) -> std::io::Result<tokio::net::T
     let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     let _ = sock.set_reuse_address(true);
     let _ = sock.set_tcp_nodelay(true);
-    let _ = sock.set_send_buffer_size(1024 * 1024);
-    let _ = sock.set_recv_buffer_size(1024 * 1024);
+    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(15))
         .with_interval(Duration::from_secs(5));
@@ -655,8 +655,8 @@ pub fn bind_tuned_tcp_listener(bind_addr: &str) -> std::io::Result<tokio::net::T
 pub fn tune_accepted_tcp_stream(stream: &mut tokio::net::TcpStream) {
     let _ = stream.set_nodelay(true);
     let sock_ref = socket2::SockRef::from(&*stream);
-    let _ = sock_ref.set_send_buffer_size(1024 * 1024);
-    let _ = sock_ref.set_recv_buffer_size(1024 * 1024);
+    let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
+    let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(15))
         .with_interval(Duration::from_secs(5));
@@ -671,8 +671,8 @@ pub fn bind_tuned_udp_socket(bind_addr: SocketAddr) -> std::io::Result<tokio::ne
     };
     let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     let _ = sock.set_reuse_address(true);
-    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
-    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(8 * 1024 * 1024);
+    let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
     sock.set_nonblocking(true)?;
     sock.bind(&bind_addr.into())?;
     let std_udp: std::net::UdpSocket = sock.into();
@@ -1172,9 +1172,19 @@ async fn ws_relay_upgrade(
             .into_response();
     }
 
+    let is_media_substream = clean_sid.ends_with("__media");
+    let ticket_sid = clean_sid.strip_suffix("__media").unwrap_or(clean_sid);
+    if ticket_sid.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid session_id" })),
+        )
+            .into_response();
+    }
+
     let active = state.active_sessions.load(Ordering::Relaxed) as u32;
     let max_sess = state.max_sessions.load(Ordering::Relaxed);
-    if active >= max_sess {
+    if !is_media_substream && active >= max_sess {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
@@ -1198,15 +1208,20 @@ async fn ws_relay_upgrade(
 
     let max_kbps: u32 = match verify_hmac_ticket_with_jti(
         &q.token,
-        clean_sid,
+        ticket_sid,
         role,
         &state.config.official_node_secret,
         now,
     ) {
         Ok((kbps, jti_opt)) => {
             if let Some((jti, exp)) = jti_opt {
-                let mut jtis = state.jti_shards[shard_idx(&jti)].lock().await;
-                if jtis.contains_key(&jti) {
+                let jti_key = if is_media_substream {
+                    format!("media:{jti}")
+                } else {
+                    jti
+                };
+                let mut jtis = state.jti_shards[shard_idx(&jti_key)].lock().await;
+                if jtis.contains_key(&jti_key) {
                     drop(jtis);
                     state.record_ip_auth_failure(&peer_ip).await;
                     return (
@@ -1215,7 +1230,7 @@ async fn ws_relay_upgrade(
                     )
                         .into_response();
                 }
-                jtis.insert(jti, exp);
+                jtis.insert(jti_key, exp);
             }
             kbps
         }
@@ -1537,27 +1552,36 @@ async fn bridge_two_ws(
     ctrl_tok: &str,
     max_kbps: u32,
 ) {
-    state.active_sessions.fetch_add(1, Ordering::Relaxed);
-    let _active_guard = ActiveSessionGuard(&state.active_sessions);
+    let is_media_substream = session_id.ends_with("__media");
+    let _active_guard = if !is_media_substream {
+        state.active_sessions.fetch_add(1, Ordering::Relaxed);
+        Some(ActiveSessionGuard(&state.active_sessions))
+    } else {
+        None
+    };
 
-    let udp_sid = kuku_remote::udp_fast::derive_relay_udp_session_id(session_id);
-    let host_bind_mac = kuku_remote::udp_fast::derive_relay_udp_bind_mac(true, session_id, host_tok);
-    let ctrl_bind_mac = kuku_remote::udp_fast::derive_relay_udp_bind_mac(false, session_id, ctrl_tok);
-    let sidx = (udp_sid as usize) & (SHARD_COUNT - 1);
-    if let Ok(mut g) = state.udp_shards[sidx].write() {
-        g.insert(
+    let _udp_guard = if !is_media_substream {
+        let udp_sid = kuku_remote::udp_fast::derive_relay_udp_session_id(session_id);
+        let host_bind_mac = kuku_remote::udp_fast::derive_relay_udp_bind_mac(true, session_id, host_tok);
+        let ctrl_bind_mac = kuku_remote::udp_fast::derive_relay_udp_bind_mac(false, session_id, ctrl_tok);
+        let sidx = (udp_sid as usize) & (SHARD_COUNT - 1);
+        if let Ok(mut g) = state.udp_shards[sidx].write() {
+            g.insert(
+                udp_sid,
+                RelayUdpPair {
+                    host_bind_mac,
+                    ctrl_bind_mac,
+                    host_addr: None,
+                    ctrl_addr: None,
+                },
+            );
+        }
+        Some(RelayUdpRouteGuard {
+            state: &state,
             udp_sid,
-            RelayUdpPair {
-                host_bind_mac,
-                ctrl_bind_mac,
-                host_addr: None,
-                ctrl_addr: None,
-            },
-        );
-    }
-    let _udp_guard = RelayUdpRouteGuard {
-        state: &state,
-        udp_sid,
+        })
+    } else {
+        None
     };
 
     let (host_tx, host_rx) = host_ws.split();

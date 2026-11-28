@@ -144,7 +144,7 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
 
 /// Performs an HTTP/1.1 WebSocket server upgrade handshake and returns `(request_path, raw_stream)`.
 pub async fn accept_ws_upgrade(stream: TcpStream) -> io::Result<(String, TcpStream)> {
-    let _ = stream.set_nodelay(true);
+    configure_low_latency_tcp(&stream);
     let mut reader = BufReader::new(stream);
     let mut req_line = String::new();
     let first_n = tokio::time::timeout(
@@ -280,8 +280,8 @@ fn promote_winning_addr(tcp_addr: &str, winner: SocketAddr) {
 pub(crate) fn configure_low_latency_tcp(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
     let sock_ref = socket2::SockRef::from(stream);
-    let _ = sock_ref.set_send_buffer_size(1024 * 1024);
-    let _ = sock_ref.set_recv_buffer_size(1024 * 1024);
+    let _ = sock_ref.set_send_buffer_size(2 * 1024 * 1024);
+    let _ = sock_ref.set_recv_buffer_size(2 * 1024 * 1024);
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(15))
         .with_interval(Duration::from_secs(5));

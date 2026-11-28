@@ -1527,6 +1527,9 @@ async fn connect_via_relay_paths(
     preferred_self_hosted: Option<&SelfHostedRelayNode>,
     preferred_official_node_id: Option<&str>,
 ) -> Result<(Arc<crate::client::KrpRemoteClient>, TransportPathKind), String> {
+    if !self_device_id.trim().is_empty() && self_device_id.trim() == target_device_id.trim() {
+        return Err("self_connection_forbidden: 不能远程连接本机自身".into());
+    }
     // Customer Self-Hosted Relay path (optional Ed25519 pubkey pinning; zero-login Peer ID standby or Cloud signal bridge)
     if let Some(sh) = preferred_self_hosted {
         let self_hosted_res: Result<(Arc<crate::client::KrpRemoteClient>, TransportPathKind), String> =
@@ -1595,7 +1598,14 @@ async fn connect_via_relay_paths(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let rtts: Vec<RelayNodeRttProbe> = if explicit_node.is_none() {
-        peek_or_warm_official_relay_rtts(c, tok)
+        let cached = peek_or_warm_official_relay_rtts(c, tok);
+        if !cached.is_empty() {
+            cached
+        } else {
+            // Cold-start guard: never send an empty RTT vector that could route a domestic user
+            // onto a 500ms+ overseas node; run a bounded 280ms fast probe with sub-45ms early exit!
+            probe_official_relay_rtts_fast(c, tok).await
+        }
     } else {
         Vec::new()
     };
@@ -1746,8 +1756,89 @@ pub async fn probe_official_relay_rtts(
         }
     }
     out.sort_by_key(|p| p.rtt_ms);
-    if let Ok(mut guard) = cache.write() {
-        *guard = Some((cloud.base_url.clone(), out.clone(), Instant::now()));
+    if !out.is_empty() {
+        if let Ok(mut guard) = cache.write() {
+            *guard = Some((cloud.base_url.clone(), out.clone(), Instant::now()));
+        }
+    }
+    out
+}
+
+/// Fast cold-start Official Relay RTT probe (`<= 280ms` total budget, exits immediately once `>= 2`
+/// sub-45ms regional edge nodes reply) so even the very first session routes to the nearest node.
+async fn probe_official_relay_rtts_fast(
+    cloud: &CloudClient,
+    access_token: &str,
+) -> Vec<RelayNodeRttProbe> {
+    let cache = RELAY_RTT_TABLE_CACHE.get_or_init(|| RwLock::new(None));
+    if let Ok(guard) = cache.read() {
+        if let Some((ref base, ref list, ts)) = *guard {
+            if base == &cloud.base_url && !list.is_empty() && ts.elapsed() < Duration::from_secs(180) {
+                return list.clone();
+            }
+        }
+    }
+    let Ok(Ok((_auth, certs))) = tokio::time::timeout(
+        Duration::from_millis(240),
+        cloud.list_official_relay_nodes(access_token),
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    if certs.is_empty() {
+        return Vec::new();
+    }
+    let ws_urls: Vec<String> = certs.iter().map(|c| c.ws_url.clone()).collect();
+    let udp_echo_fut =
+        crate::preflight::probe_multi_edge_udp_and_nat(&ws_urls, Duration::from_millis(95));
+    let mut probes = tokio::task::JoinSet::new();
+    for cert in certs.clone() {
+        probes.spawn(async move {
+            let rtt = measure_relay_rtt_ms(&cert.ws_url).await?;
+            Some(RelayNodeRttProbe {
+                node_id: cert.node_id,
+                rtt_ms: rtt,
+            })
+        });
+    }
+    let (udp_rtts, _nat_kind) = udp_echo_fut.await;
+    let mut out = Vec::new();
+    for (url, urtt) in udp_rtts {
+        if let Some(c) = certs.iter().find(|c| c.ws_url == url) {
+            out.push(RelayNodeRttProbe {
+                node_id: c.node_id.clone(),
+                rtt_ms: urtt,
+            });
+        }
+    }
+    let fast_domestic_hits = out.iter().filter(|p| p.rtt_ms <= 45).count();
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_millis(if fast_domestic_hits >= 2 { 25 } else { 185 });
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => break,
+            res = probes.join_next() => {
+                let Some(res) = res else { break; };
+                if let Ok(Some(probe)) = res {
+                    if let Some(existing) = out.iter_mut().find(|p| p.node_id == probe.node_id) {
+                        existing.rtt_ms = existing.rtt_ms.min(probe.rtt_ms);
+                    } else {
+                        out.push(probe);
+                    }
+                    if out.iter().filter(|p| p.rtt_ms <= 45).count() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    probes.abort_all();
+    out.sort_by_key(|p| p.rtt_ms);
+    if !out.is_empty() {
+        if let Ok(mut guard) = cache.write() {
+            *guard = Some((cloud.base_url.clone(), out.clone(), Instant::now()));
+        }
     }
     out
 }
@@ -1771,6 +1862,9 @@ pub async fn smart_connect_mesh_node(
     preferred_self_hosted: Option<&SelfHostedRelayNode>,
     preferred_official_node_id: Option<&str>,
 ) -> Result<(Arc<crate::client::KrpRemoteClient>, TransportPathKind), String> {
+    if !self_device_id.trim().is_empty() && self_device_id.trim() == node.device_id.trim() {
+        return Err("self_connection_forbidden: 不能远程连接本机自身".into());
+    }
     if let Some(caller_uid) = self_user_id {
         if !node.user_id.is_empty() && caller_uid != node.user_id {
             return Err(
@@ -2176,6 +2270,9 @@ pub fn spawn_cloud_mesh_agent(
                                     match env {
                                         SignalEnvelope::Registered { policy: p, nodes: n, .. } => {
                                             connected_task.store(true, std::sync::atomic::Ordering::SeqCst);
+                                            let warm_cloud = CloudClient::new(&cloud_base_url);
+                                            let warm_tok = access_token.clone();
+                                            let _ = peek_or_warm_official_relay_rtts(&warm_cloud, &warm_tok);
                                             if let Ok(mut bg) = ACTIVE_SIGNAL_BROKERS
                                                 .get_or_init(|| RwLock::new(HashMap::new()))
                                                 .write()

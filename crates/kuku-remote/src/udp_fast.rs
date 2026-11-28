@@ -696,14 +696,15 @@ impl UdpVideoReassembler {
     fn evict_stale(&mut self, frame_seq: u32, now: Instant) -> bool {
         let mut loss_detected = false;
         self.in_flight.retain(|&s, f| {
-            let expired = now.saturating_duration_since(f.started_at) >= Duration::from_millis(95)
-                || frame_seq.saturating_sub(s) >= 3;
+            let max_seq_gap = if f.frag_total >= 16 { 32 } else { 18 };
+            let expired = now.saturating_duration_since(f.started_at) >= Duration::from_millis(650)
+                || frame_seq.saturating_sub(s) >= max_seq_gap;
             if expired {
                 loss_detected = true;
             }
             !expired
         });
-        if self.in_flight.len() >= 4 && !self.in_flight.contains_key(&frame_seq) {
+        if self.in_flight.len() >= 16 && !self.in_flight.contains_key(&frame_seq) {
             if let Some(&oldest_seq) = self.in_flight.keys().min() {
                 self.in_flight.remove(&oldest_seq);
                 loss_detected = true;
@@ -779,13 +780,13 @@ impl UdpVideoReassembler {
             return UdpReassemblyOutcome::default();
         }
 
-        // Single-datagram fast path (typical 360p–720p P-frames are 400–1100 bytes -> 1 UDP packet!)
+        // Single-datagram fast path (typical P-frames are 400–1100 bytes -> 1 UDP packet!)
         if frag_total == 1 {
             let mut nack_requests = Vec::new();
             let prev_seq = frame_seq.wrapping_sub(1);
             if let Some(prev_entry) = self.in_flight.get_mut(&prev_seq) {
-                if now.saturating_duration_since(prev_entry.started_at) < Duration::from_millis(55)
-                    && prev_entry.frag_total.saturating_sub(prev_entry.received_count) <= 4
+                if now.saturating_duration_since(prev_entry.started_at) < Duration::from_millis(380)
+                    && prev_entry.frag_total.saturating_sub(prev_entry.received_count) <= 24
                 {
                     let missing = prev_entry.collect_unrecoverable_gap_nacks(prev_entry.frag_total);
                     if !missing.is_empty() {
@@ -793,11 +794,16 @@ impl UdpVideoReassembler {
                     }
                 }
             }
-            if nack_requests.is_empty() {
+            let has_inflight_keyframe = self.in_flight.iter().any(|(&s, f)| {
+                s < frame_seq
+                    && f.frag_total >= 4
+                    && now.saturating_duration_since(f.started_at) < Duration::from_millis(450)
+            });
+            if nack_requests.is_empty() && !has_inflight_keyframe {
                 let had_older_incomplete = self.in_flight.iter().any(|(&s, _)| s < frame_seq);
                 self.in_flight.retain(|&s, f| {
                     s > frame_seq
-                        && now.saturating_duration_since(f.started_at) < Duration::from_millis(90)
+                        && now.saturating_duration_since(f.started_at) < Duration::from_millis(650)
                 });
                 self.last_completed_seq = frame_seq;
                 return UdpReassemblyOutcome {
@@ -815,8 +821,8 @@ impl UdpVideoReassembler {
         let prev_seq = frame_seq.wrapping_sub(1);
         if !is_rtx {
             if let Some(prev_entry) = self.in_flight.get_mut(&prev_seq) {
-                if now.saturating_duration_since(prev_entry.started_at) < Duration::from_millis(55)
-                    && prev_entry.frag_total.saturating_sub(prev_entry.received_count) <= 4
+                if now.saturating_duration_since(prev_entry.started_at) < Duration::from_millis(380)
+                    && prev_entry.frag_total.saturating_sub(prev_entry.received_count) <= 24
                 {
                     let missing = prev_entry.collect_unrecoverable_gap_nacks(prev_entry.frag_total);
                     if !missing.is_empty() {
@@ -950,8 +956,8 @@ impl UdpVideoReassembler {
     }
 }
 
-const RTX_RING_CAP: usize = 128;
-const RTX_MAX_AGE: Duration = Duration::from_millis(120);
+const RTX_RING_CAP: usize = 512;
+const RTX_MAX_AGE: Duration = Duration::from_millis(650);
 
 struct CachedVideoFragment {
     frame_seq: u32,
@@ -960,8 +966,8 @@ struct CachedVideoFragment {
     plaintext: Vec<u8>,
 }
 
-/// Bounded 128-slot sent-fragment cache + token-bucket RTX bandwidth cap (`rtx_cap_bps`) and
-/// 120ms late-packet rejection guard so NACK bursts never cause a retransmission avalanche.
+/// Bounded 512-slot sent-fragment cache + token-bucket RTX bandwidth cap (`rtx_cap_bps`) and
+/// 650ms late-packet rejection guard so NACK bursts recover 1080p keyframes cleanly over WAN.
 struct UdpRtxSentCache {
     ring: std::collections::VecDeque<CachedVideoFragment>,
     cap_bytes_per_sec: f64,
@@ -975,8 +981,8 @@ impl UdpRtxSentCache {
     fn new(now: Instant) -> Self {
         Self {
             ring: std::collections::VecDeque::with_capacity(RTX_RING_CAP),
-            cap_bytes_per_sec: 128.0 * 1024.0,
-            tokens_bytes: 48.0 * 1024.0,
+            cap_bytes_per_sec: 512.0 * 1024.0,
+            tokens_bytes: 256.0 * 1024.0,
             last_refill: now,
             late_rejected_count: 0,
             budget_rejected_count: 0,
@@ -984,7 +990,7 @@ impl UdpRtxSentCache {
     }
 
     fn set_target_bitrate_bps(&mut self, target_bps: u32) {
-        let cap = ((target_bps as f64) / 8.0 * 0.20).clamp(32.0 * 1024.0, 1.5 * 1024.0 * 1024.0);
+        let cap = ((target_bps as f64) / 8.0 * 0.35).clamp(128.0 * 1024.0, 3.0 * 1024.0 * 1024.0);
         self.cap_bytes_per_sec = cap;
     }
 
@@ -1015,7 +1021,7 @@ impl UdpRtxSentCache {
     fn fetch_for_rtx(&mut self, frame_seq: u32, frag_idx: u16, now: Instant) -> Option<Vec<u8>> {
         let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
         self.last_refill = now;
-        let max_burst = (self.cap_bytes_per_sec * 0.5).max(16.0 * 1024.0);
+        let max_burst = (self.cap_bytes_per_sec * 0.75).max(128.0 * 1024.0);
         self.tokens_bytes = (self.tokens_bytes + elapsed * self.cap_bytes_per_sec).min(max_burst);
 
         let found = self
@@ -1128,7 +1134,13 @@ impl HostUdpSessionHandle {
         let Some(dgrams) = dgrams_opt else {
             return false;
         };
-        for dgram in dgrams {
+        let total_dgrams = dgrams.len();
+        for (idx, dgram) in dgrams.into_iter().enumerate() {
+            // Smooth micro-burst pacing on multi-fragment keyframes (>10 packets, ~210 Mbps ceiling)
+            // prevents router/NAT/OS UDP socket queue tail drops while adding <4ms to a 100 KB IDR!
+            if total_dgrams > 10 && idx > 0 && idx % 8 == 0 {
+                tokio::time::sleep(Duration::from_micros(350)).await;
+            }
             if self.mux.socket.send_to(&dgram, addr).await.is_err() {
                 return false;
             }
@@ -1137,11 +1149,18 @@ impl HostUdpSessionHandle {
     }
 }
 
+pub(crate) fn tune_udp_socket_buffers(sock: &std::net::UdpSocket) {
+    let sock_ref = socket2::SockRef::from(sock);
+    let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
+    let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+}
+
 impl HostUdpMux {
     pub fn bind_matching(tcp_bind_ip: std::net::IpAddr, preferred_port: u16) -> Option<Arc<Self>> {
         let std_sock = std::net::UdpSocket::bind((tcp_bind_ip, preferred_port))
             .or_else(|_| std::net::UdpSocket::bind((tcp_bind_ip, 0)))
             .ok()?;
+        tune_udp_socket_buffers(&std_sock);
         let local_port = std_sock.local_addr().ok()?.port();
         std_sock.set_nonblocking(true).ok()?;
         let sock = UdpSocket::from_std(std_sock).ok()?;
@@ -1168,16 +1187,36 @@ impl HostUdpMux {
             ([0, 0, 0, 0], 0).into()
         };
         let std_sock = std::net::UdpSocket::bind(bind_any).ok()?;
+        tune_udp_socket_buffers(&std_sock);
         let local_port = std_sock.local_addr().ok()?.port();
         std_sock.set_nonblocking(true).ok()?;
         let sock = UdpSocket::from_std(std_sock).ok()?;
         let host_mac = derive_relay_udp_bind_mac(true, &relay_sid, &host_token);
+        let prebind_sid = derive_relay_udp_session_id(&relay_sid);
         let mux = Arc::new(Self {
             socket: Arc::new(sock),
             local_port,
             relay_info: Some((relay_sid, relay_port)),
             relay_bind_target: Some((relay_addr, host_mac)),
             sessions: Mutex::new(HashMap::new()),
+        });
+        // Pre-bind `host_addr` on `kuku-relay` immediately (before `Hello` even arrives!) so the
+        // controller's very first t=0ms `UDP_PKT_PROBE` is routed with zero race drop!
+        let prebind_sock = Arc::clone(&mux.socket);
+        let weak_mux = Arc::downgrade(&mux);
+        tokio::spawn(async move {
+            let mut seq = 1_000_000u64;
+            for delay_ms in [0u64, 75, 200, 450] {
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                if weak_mux.upgrade().is_none() {
+                    return;
+                }
+                let pkt = build_relay_bind_datagram(true, prebind_sid, seq, &host_mac);
+                seq = seq.wrapping_add(1);
+                let _ = prebind_sock.send_to(&pkt, relay_addr).await;
+            }
         });
         Self::spawn_rx_loop(&mux);
         Some(mux)
@@ -1274,7 +1313,7 @@ impl HostUdpMux {
             let weak_slot: Weak<HostUdpSessionSlot> = Arc::downgrade(&slot);
             tokio::spawn(async move {
                 let mut seq = 1u64;
-                for fast_delay_ms in [0u64, 120, 360] {
+                for fast_delay_ms in [0u64, 60, 180, 400] {
                     if fast_delay_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(fast_delay_ms)).await;
                     }
@@ -1297,9 +1336,9 @@ impl HostUdpMux {
                         .is_some_and(|(_, seen)| seen.elapsed() < Duration::from_secs(5));
                     drop(live);
                     tokio::time::sleep(if active {
-                        Duration::from_secs(10)
+                        Duration::from_secs(8)
                     } else {
-                        Duration::from_millis(1800)
+                        Duration::from_millis(650)
                     })
                     .await;
                     if weak_slot.upgrade().is_none() {
@@ -1517,10 +1556,15 @@ mod tests {
         assert!(final_out.rtx_recovered);
         assert_eq!(final_out.completed_frame.unwrap(), orig_frame);
 
-        // Late NACK (> 120ms) MUST be rejected without wasting retransmission bandwidth!
+        // WAN RTT NACK (150ms <= 650ms) succeeds, whereas stale NACK (> 650ms) is rejected!
         assert!(
             rtx_cache
                 .fetch_for_rtx(12, 0, now + Duration::from_millis(150))
+                .is_some()
+        );
+        assert!(
+            rtx_cache
+                .fetch_for_rtx(12, 2, now + Duration::from_millis(700))
                 .is_none()
         );
         assert_eq!(rtx_cache.late_rejected_count, 1);

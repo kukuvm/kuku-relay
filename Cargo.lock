@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "kuku-apk"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "flate2",
  "kuku-core",
@@ -816,7 +816,7 @@ dependencies = [
 
 [[package]]
 name = "kuku-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "kuku-proto"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "ed25519-dalek",
  "kuku-core",
@@ -839,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "kuku-relay"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "axum",
  "bytes",
@@ -860,7 +860,7 @@ dependencies = [
 
 [[package]]
 name = "kuku-remote"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "flate2",
  "kuku-apk",

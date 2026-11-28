@@ -61,6 +61,34 @@ fn split_bind_host_port(bind: &str, default_host: &str, default_port: u16) -> (S
     (default_host.to_owned(), default_port)
 }
 
+#[cfg(target_os = "linux")]
+fn tune_linux_relay_kernel_net() {
+    let ensure_min_u64 = |path: &str, floor: u64| {
+        let cur = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if cur < floor {
+            let _ = std::fs::write(path, format!("{floor}\n"));
+        }
+    };
+    // Unlock >= 16 MiB kernel socket buffer ceilings so `setsockopt(SO_RCVBUF/SO_SNDBUF, 8 MiB)`
+    // is never silently clamped to Linux's 208 KB default during 1080p/144Hz keyframe bursts.
+    ensure_min_u64("/proc/sys/net/core/rmem_max", 16 * 1024 * 1024);
+    ensure_min_u64("/proc/sys/net/core/wmem_max", 16 * 1024 * 1024);
+    ensure_min_u64("/proc/sys/net/core/netdev_max_backlog", 16_384);
+    // Keep TCP cwnd warm across static-screen idle intervals and enable BBR + fq pacing if available.
+    let _ = std::fs::write("/proc/sys/net/ipv4/tcp_slow_start_after_idle", "0\n");
+    let _ = std::fs::write("/proc/sys/net/ipv4/tcp_mtu_probing", "1\n");
+    let _ = std::fs::write("/proc/sys/net/core/default_qdisc", "fq\n");
+    if std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")
+        .map(|s| s.split_whitespace().any(|c| c == "bbr"))
+        .unwrap_or(true)
+    {
+        let _ = std::fs::write("/proc/sys/net/ipv4/tcp_congestion_control", "bbr\n");
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -92,6 +120,9 @@ async fn main() {
         );
         return;
     }
+
+    #[cfg(target_os = "linux")]
+    tune_linux_relay_kernel_net();
 
     let env_host = std::env::var("RELAY_HOST").unwrap_or_else(|_| "0.0.0.0".to_owned());
     let env_port = cli_flag(&args, "--port")

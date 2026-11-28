@@ -20,6 +20,8 @@ use ring::rand::SystemRandom;
 pub const E2EE_HANDSHAKE_MAGIC: u8 = 0x7E;
 pub const E2EE_HANDSHAKE_CLIENT_INIT: u8 = 0x01;
 pub const E2EE_HANDSHAKE_HOST_ACCEPT: u8 = 0x02;
+pub const E2EE_MEDIA_CLIENT_BIND: u8 = 0x11;
+pub const E2EE_MEDIA_HOST_BIND: u8 = 0x12;
 pub const E2EE_HANDSHAKE_LEN: usize = 34;
 
 pub const E2EE_SEALED_FRAME_MAGIC: u8 = 0x7F;
@@ -334,6 +336,82 @@ pub fn verify_dynamic_token_channel_binding(
     false
 }
 
+/// Derives the companion dedicated video-stream WebSocket URL (`/v1/relay/{sid}__media?...`) from
+/// a primary control relay WebSocket URL so video frames and mouse/keyboard input traverse
+/// physically separate TCP sockets with zero head-of-line blocking.
+pub fn derive_media_relay_ws_url(relay_ws_url: &str) -> Option<String> {
+    let trimmed = relay_ws_url.trim();
+    let (path_part, query_opt) = match trimmed.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (trimmed, None),
+    };
+    let clean_path = path_part.trim_end_matches('/');
+    let (_, sid) = clean_path.rsplit_once("/v1/relay/")?;
+    if sid.is_empty() || sid.ends_with("__media") || sid.contains('/') {
+        return None;
+    }
+    match query_opt {
+        Some(q) if !q.is_empty() => Some(format!("{clean_path}__media?{q}")),
+        _ => Some(format!("{clean_path}__media")),
+    }
+}
+
+/// Constant-time 34-byte proof comparison for dedicated media channel binding frames.
+pub fn constant_time_eq_34(actual: &[u8], expected: &[u8; E2EE_HANDSHAKE_LEN]) -> bool {
+    if actual.len() != E2EE_HANDSHAKE_LEN {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in actual.iter().zip(expected.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Deterministically derives `(client_bind_34B, host_bind_34B, host_tx_cipher, client_rx_cipher)`
+/// from an authenticated primary channel's `transcript_id` (`0` extra X25519 keygen, `0.5` RTT bind,
+/// cryptographic MITM binding to the primary E2EE session).
+pub fn derive_media_channel_ciphers(
+    transcript_id: &[u8; 32],
+) -> Result<
+    (
+        [u8; E2EE_HANDSHAKE_LEN],
+        [u8; E2EE_HANDSHAKE_LEN],
+        KrpE2eeHalfCipher,
+        KrpE2eeHalfCipher,
+    ),
+    String,
+> {
+    let prk = Salt::new(HKDF_SHA256, b"kuku-krp-e2ee-v1-media-salt").extract(transcript_id);
+    let expand_32 = |label: &[u8]| -> Result<[u8; 32], String> {
+        let info = [label];
+        let okm = prk
+            .expand(&info, HkdfLen32)
+            .map_err(|_| "HKDF media expand failed".to_owned())?;
+        let mut out = [0u8; 32];
+        okm.fill(&mut out)
+            .map_err(|_| "HKDF media fill failed".to_owned())?;
+        Ok(out)
+    };
+    let media_h2c_key = expand_32(b"kuku-krp-e2ee-v1-media-h2c")?;
+    let c_mac = expand_32(b"kuku-krp-e2ee-v1-media-cbind")?;
+    let h_mac = expand_32(b"kuku-krp-e2ee-v1-media-hbind")?;
+
+    let mut client_bind = [0u8; E2EE_HANDSHAKE_LEN];
+    client_bind[0] = E2EE_HANDSHAKE_MAGIC;
+    client_bind[1] = E2EE_MEDIA_CLIENT_BIND;
+    client_bind[2..34].copy_from_slice(&c_mac);
+
+    let mut host_bind = [0u8; E2EE_HANDSHAKE_LEN];
+    host_bind[0] = E2EE_HANDSHAKE_MAGIC;
+    host_bind[1] = E2EE_MEDIA_HOST_BIND;
+    host_bind[2..34].copy_from_slice(&h_mac);
+
+    let host_tx = KrpE2eeHalfCipher::from_raw_key(&media_h2c_key)?;
+    let client_rx = KrpE2eeHalfCipher::from_raw_key(&media_h2c_key)?;
+    Ok((client_bind, host_bind, host_tx, client_rx))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,5 +456,21 @@ mod tests {
             !verify_exact_pin_channel_binding(&h2_tid, &pin_proof, "My-Pin-8899"),
             "active MITM relay forwarding client's proof onto second X25519 leg MUST fail!"
         );
+
+        assert_eq!(
+            derive_media_relay_ws_url("ws://8.156.36.227:17690/v1/relay/sess-123?role=controller&token=abc"),
+            Some("ws://8.156.36.227:17690/v1/relay/sess-123__media?role=controller&token=abc".into())
+        );
+        assert_eq!(
+            derive_media_relay_ws_url("ws://8.156.36.227:17690/v1/relay/sess-123__media?role=host"),
+            None
+        );
+        let (cb, hb, mut m_tx, mut m_rx) = derive_media_channel_ciphers(&c_tid).unwrap();
+        assert!(constant_time_eq_34(&cb, &cb));
+        assert!(!constant_time_eq_34(&cb, &hb));
+        let m_sealed = m_tx.seal(E2EE_INNER_BINARY, &[0x01, 0xaa, 0xbb]).unwrap();
+        let (m_op, m_plain) = m_rx.open(&m_sealed).unwrap();
+        assert_eq!(m_op, E2EE_INNER_BINARY);
+        assert_eq!(m_plain, vec![0x01, 0xaa, 0xbb]);
     }
 }
