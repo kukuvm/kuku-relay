@@ -33,7 +33,7 @@ pub use cloud::{
     normalize_private_node_ws_url, parse_semver_triple, private_node_scope_id,
     validate_self_hosted_access_key, ws_to_http_base,
 };
-pub use policy::{EntitlementPolicy, KUKU_APP_DISPLAY_VERSION};
+pub use policy::{DynamicNetworkProfile, EntitlementPolicy, KUKU_APP_DISPLAY_VERSION};
 pub use url::{RemoteAppLaunchUri, is_safe_package_name, normalize_orientation, percent_decode, percent_encode};
 pub use wire::{
     CURSOR_SHAPE_LEN, CursorShapeKind, CursorShapeSync, DirtyRect, KrpInputPacket, NavActionCode,
@@ -554,6 +554,9 @@ pub enum KrpRpcMessage {
         /// without re-prompting manual host approval or expiring 5-minute dynamic tokens.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reconnect_ticket: Option<String>,
+        /// Optional latest cached `DynamicNetworkProfile` propagated peer-to-peer during KRP handshake.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network_profile: Option<DynamicNetworkProfile>,
     },
     TargetsSnapshot {
         targets: Vec<RemoteTargetSummary>,
