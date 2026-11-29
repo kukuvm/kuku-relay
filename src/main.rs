@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
-use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
-use axum::serve::ListenerExt;
+use kuku_proto::OfficialRelayNodeCert;
 use kuku_relay::{
-    PROTOCOL_VERSION, RelayConfig, RelayState, bind_random_high_port_sync,
-    bind_tuned_addr_str_sync, bind_tuned_udp_socket, build_router, detect_primary_local_ip,
-    generate_access_key, generate_ed25519_keypair, spawn_udp_relay, tune_accepted_tcp_stream,
-    validate_access_key,
+    RelayRuntimeOptions, RelayServerConfig, RelayState, generate_ed25519_keypair,
+    load_persisted_runtime_state, now_epoch_ms, run_dynamic_relay_server,
 };
 
 fn cli_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -16,36 +16,7 @@ fn cli_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         .map(|w| w[1].as_str())
 }
 
-fn has_flag(args: &[String], flag: &str) -> bool {
-    args.iter().any(|a| a == flag)
-}
-
-#[cfg(target_os = "linux")]
-fn tune_linux_kernel_net() {
-    let ensure_min_u64 = |path: &str, floor: u64| {
-        let cur = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        if cur < floor {
-            let _ = std::fs::write(path, format!("{floor}\n"));
-        }
-    };
-    ensure_min_u64("/proc/sys/net/core/rmem_max", 16 * 1024 * 1024);
-    ensure_min_u64("/proc/sys/net/core/wmem_max", 16 * 1024 * 1024);
-    ensure_min_u64("/proc/sys/net/core/netdev_max_backlog", 16_384);
-    let _ = std::fs::write("/proc/sys/net/ipv4/tcp_slow_start_after_idle", "0\n");
-    let _ = std::fs::write("/proc/sys/net/ipv4/tcp_mtu_probing", "1\n");
-    let _ = std::fs::write("/proc/sys/net/core/default_qdisc", "fq\n");
-    if std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")
-        .map(|s| s.split_whitespace().any(|c| c == "bbr"))
-        .unwrap_or(true)
-    {
-        let _ = std::fs::write("/proc/sys/net/ipv4/tcp_congestion_control", "bbr\n");
-    }
-}
-
-async fn shutdown_signal() {
+async fn shutdown_signal(state: Arc<RelayState>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -66,86 +37,82 @@ async fn shutdown_signal() {
         _ = ctrl_c => {}
         _ = terminate => {}
     }
-    eprintln!("kuku-relay shutting down gracefully...");
+    state.draining.store(true, Ordering::Relaxed);
+    eprintln!("kuku-relay draining and shutting down gracefully...");
 }
 
-fn print_startup_banner(
-    bind_addr: SocketAddr,
-    public_host: &str,
-    public_port_override: Option<u16>,
-    access_key: &str,
-    pubkey_hex: Option<&str>,
-    max_sessions: usize,
-) {
-    let listen_port = bind_addr.port();
-    let external_port = public_port_override.filter(|&p| p > 0).unwrap_or(listen_port);
-    let display_ip = match public_host.trim() {
-        "" | "0.0.0.0" | "::" => detect_primary_local_ip(),
-        other => other.to_owned(),
-    };
-    let endpoint = format!("ws://{display_ip}:{external_port}");
-    let sessions_label = if max_sessions == 0 {
-        "Unlimited".to_owned()
-    } else {
-        max_sessions.to_string()
-    };
+fn split_bind_host_port(bind: &str, default_host: &str, default_port: u16) -> (String, u16) {
+    if let Ok(sock) = bind.parse::<std::net::SocketAddr>() {
+        return (sock.ip().to_string(), sock.port());
+    }
+    if let Some((h, p)) = bind.rsplit_once(':') {
+        if let Ok(port) = p.trim().parse::<u16>() {
+            let clean_h = h.trim();
+            return (
+                if clean_h.is_empty() {
+                    default_host.to_owned()
+                } else {
+                    clean_h.to_owned()
+                },
+                port,
+            );
+        }
+    }
+    (default_host.to_owned(), default_port)
+}
 
-    println!();
-    println!("========================================================================");
-    println!("  KuKu Relay v{} - Ready", env!("CARGO_PKG_VERSION"));
-    println!("========================================================================");
-    println!();
-    println!("  Status          : Running (Dual-Channel TCP/WS + KRP-UDP)");
-    println!("  Protocol        : v{PROTOCOL_VERSION} (End-to-End Encrypted X25519 + ChaCha20-Poly1305)");
-    println!("  Listen Address  : {bind_addr}");
-    println!("  Session Limit   : {sessions_label}");
-    if external_port != listen_port {
-        println!("  NAT Port Map    : {display_ip}:{external_port} -> {bind_addr}");
+#[cfg(target_os = "linux")]
+fn tune_linux_relay_kernel_net() {
+    let ensure_min_u64 = |path: &str, floor: u64| {
+        let cur = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if cur < floor {
+            let _ = std::fs::write(path, format!("{floor}\n"));
+        }
+    };
+    // Unlock >= 16 MiB kernel socket buffer ceilings so `setsockopt(SO_RCVBUF/SO_SNDBUF, 8 MiB)`
+    // is never silently clamped to Linux's 208 KB default during 1080p/144Hz keyframe bursts.
+    ensure_min_u64("/proc/sys/net/core/rmem_max", 16 * 1024 * 1024);
+    ensure_min_u64("/proc/sys/net/core/wmem_max", 16 * 1024 * 1024);
+    ensure_min_u64("/proc/sys/net/core/netdev_max_backlog", 16_384);
+    // Keep TCP cwnd warm across static-screen idle intervals and enable BBR + fq pacing if available.
+    let _ = std::fs::write("/proc/sys/net/ipv4/tcp_slow_start_after_idle", "0\n");
+    let _ = std::fs::write("/proc/sys/net/ipv4/tcp_mtu_probing", "1\n");
+    let _ = std::fs::write("/proc/sys/net/core/default_qdisc", "fq\n");
+    if std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")
+        .map(|s| s.split_whitespace().any(|c| c == "bbr"))
+        .unwrap_or(true)
+    {
+        let _ = std::fs::write("/proc/sys/net/ipv4/tcp_congestion_control", "bbr\n");
     }
-    println!();
-    println!("------------------------------------------------------------------------");
-    println!("  Client Configuration");
-    println!("------------------------------------------------------------------------");
-    println!();
-    println!("  Server URL      : {endpoint}");
-    println!("  Host:Port       : {display_ip}:{external_port}");
-    println!("  Access Key      : {access_key}");
-    if let Some(pk) = pubkey_hex {
-        println!("  Public Key      : {pk}");
-    }
-    println!();
-    println!("  Health Check    : http://{display_ip}:{external_port}/healthz");
-    println!();
-    println!("========================================================================");
-    println!();
 }
 
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if has_flag(&args, "--help") || has_flag(&args, "-h") {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Usage: kuku-relay [OPTIONS]\n\n\
-             Options:\n  \
-               --port, -p <PORT>        TCP/UDP listen port (or RELAY_PORT; default: random 10000-50000)\n  \
-               --public-port <PORT>     External NAT mapped port shown in Server URL (or RELAY_PUBLIC_PORT)\n  \
-               --bind <HOST:PORT>       Explicit bind address (overrides --port)\n  \
-               --key, --access-key, -k  Shared Access Key >= 8 chars (or KUKU_RELAY_KEY / SELF_HOSTED_ACCESS_KEY)\n  \
-               --public-ip <HOST>       Public IP or domain displayed in connection summary (or RELAY_PUBLIC_IP)\n  \
-               --pubkey <HEX>           Optional 64-hex Ed25519 public key fingerprint (or KUKU_RELAY_PUBKEY)\n  \
-               --max-sessions <N>       Optional concurrent session ceiling (0 = unlimited, default: 0)\n  \
-               --trust-proxy            Honor X-Forwarded-For / X-Real-IP from local reverse proxies\n  \
-               --keygen                 Generate an Ed25519 keypair JSON and exit\n  \
-               --version, -V            Print version and exit\n  \
-               --help, -h               Show this help message"
+            "Usage: kuku-relay [--bind 0.0.0.0:17690] [--port 17690] [--keygen] [--version]\n\n\
+             Official KuKu Cloud zero-copy high-concurrency managed edge relay. Environment:\n  \
+             OFFICIAL_AUTHORITY_PUBKEY_HEX\n  \
+             OFFICIAL_NODE_SECRET\n  \
+             OFFICIAL_NODE_CERT_JSON\n  \
+             CLOUD_HEARTBEAT_URL (optional, e.g. https://api.kukuvm.com/v1/relay/heartbeat)\n  \
+             CLOUD_HEARTBEAT_TOKEN (optional, Bearer token from /v1/relay/enroll)\n  \
+             RELAY_STATE_FILE (optional, default: /var/lib/kuku-relay/runtime-state.json if writable)\n  \
+             RELAY_AUTO_UPDATE (default: true, verifies Ed25519 SignedRelayUpdateManifest)\n  \
+             RELAY_MAX_SESSIONS (default: 2000)\n  \
+             RELAY_MAX_BANDWIDTH_MBPS (default: 1000)"
         );
         return;
     }
-    if has_flag(&args, "--version") || has_flag(&args, "-V") {
-        println!("kuku-relay {}", env!("CARGO_PKG_VERSION"));
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("kuku-relay {}", kuku_proto::KUKU_APP_DISPLAY_VERSION);
         return;
     }
-    if has_flag(&args, "--keygen") {
+    if args.iter().any(|a| a == "--keygen") {
         let kp = generate_ed25519_keypair();
         println!(
             "{}",
@@ -153,127 +120,130 @@ async fn main() {
         );
         return;
     }
-    if has_flag(&args, "--no-auth") {
-        eprintln!("FATAL: unauthenticated mode is disabled. Please configure an Access Key (>= 8 chars).");
-        std::process::exit(1);
-    }
 
     #[cfg(target_os = "linux")]
-    tune_linux_kernel_net();
+    tune_linux_relay_kernel_net();
 
-    let host = std::env::var("RELAY_HOST").unwrap_or_else(|_| "0.0.0.0".to_owned());
-    let explicit_port = cli_flag(&args, "--port")
+    let env_host = std::env::var("RELAY_HOST").unwrap_or_else(|_| "0.0.0.0".to_owned());
+    let env_port = cli_flag(&args, "--port")
         .or_else(|| cli_flag(&args, "-p"))
         .map(str::to_owned)
         .or_else(|| std::env::var("RELAY_PORT").ok())
-        .or_else(|| std::env::var("PORT").ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-
-    let public_port_override = cli_flag(&args, "--public-port")
-        .map(str::to_owned)
-        .or_else(|| std::env::var("RELAY_PUBLIC_PORT").ok())
         .and_then(|s| s.trim().parse::<u16>().ok())
-        .filter(|&p| p > 0);
+        .unwrap_or(17690);
 
-    let std_listener = if let Some(bind_arg) = cli_flag(&args, "--bind") {
-        bind_tuned_addr_str_sync(bind_arg).unwrap_or_else(|e| {
-            eprintln!("FATAL: failed to bind {bind_arg}: {e}");
-            std::process::exit(1);
-        })
-    } else if let Some(port_str) = explicit_port {
-        let bind_addr = format!("{host}:{port_str}");
-        bind_tuned_addr_str_sync(&bind_addr).unwrap_or_else(|e| {
-            eprintln!("FATAL: failed to bind {bind_addr}: {e}");
-            std::process::exit(1);
-        })
-    } else {
-        bind_random_high_port_sync(&host).unwrap_or_else(|e| {
-            eprintln!("FATAL: failed to bind random port on {host}: {e}");
-            std::process::exit(1);
-        })
+    let (bind_host, mut initial_port) = match cli_flag(&args, "--bind") {
+        Some(b) => split_bind_host_port(b, &env_host, env_port),
+        None => (env_host, env_port),
     };
-    let local_addr = std_listener
-        .local_addr()
-        .expect("failed to query bound address");
 
-    let raw_key = cli_flag(&args, "--key")
-        .or_else(|| cli_flag(&args, "--access-key"))
-        .or_else(|| cli_flag(&args, "-k"))
-        .map(str::to_owned)
-        .or_else(|| std::env::var("KUKU_RELAY_KEY").ok())
-        .or_else(|| std::env::var("SELF_HOSTED_ACCESS_KEY").ok())
+    let state_file: Option<PathBuf> = std::env::var("RELAY_STATE_FILE")
+        .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(generate_access_key);
+        .map(PathBuf::from)
+        .or_else(|| {
+            let default_dir = PathBuf::from("/var/lib/kuku-relay");
+            default_dir.is_dir().then(|| default_dir.join("runtime-state.json"))
+        });
 
-    let access_key = validate_access_key(Some(&raw_key)).unwrap_or_else(|e| {
-        eprintln!("FATAL: {e}");
+    let persisted = state_file
+        .as_deref()
+        .and_then(load_persisted_runtime_state);
+    if cli_flag(&args, "--bind").is_none() && cli_flag(&args, "--port").is_none() {
+        if let Some(ref p) = persisted {
+            if p.listen_port > 0 {
+                initial_port = p.listen_port;
+            }
+        }
+    }
+
+    let official_authority_pubkey_hex = std::env::var("OFFICIAL_AUTHORITY_PUBKEY_HEX")
+        .unwrap_or_else(|_| {
+            eprintln!("FATAL: OFFICIAL_AUTHORITY_PUBKEY_HEX is required for official relay nodes");
+            std::process::exit(1);
+        });
+    let official_node_secret = std::env::var("OFFICIAL_NODE_SECRET").unwrap_or_else(|_| {
+        eprintln!("FATAL: OFFICIAL_NODE_SECRET is required for official relay nodes");
         std::process::exit(1);
     });
+    let official_cert_raw = std::env::var("OFFICIAL_NODE_CERT_JSON").unwrap_or_else(|_| {
+        eprintln!("FATAL: OFFICIAL_NODE_CERT_JSON is required for official relay nodes");
+        std::process::exit(1);
+    });
+    let mut official_node_cert =
+        serde_json::from_str::<OfficialRelayNodeCert>(official_cert_raw.trim()).unwrap_or_else(
+            |e| {
+                eprintln!("FATAL: invalid OFFICIAL_NODE_CERT_JSON: {e}");
+                std::process::exit(1);
+            },
+        );
+    if let Some(saved_cert) = persisted.as_ref().and_then(|p| p.cert.clone()) {
+        if saved_cert.issued_at_ms >= official_node_cert.issued_at_ms
+            && saved_cert
+                .verify_with_authority_pubkey(&official_authority_pubkey_hex, now_epoch_ms())
+                .is_ok()
+        {
+            official_node_cert = saved_cert;
+        }
+    }
 
-    let server_pubkey_hex = cli_flag(&args, "--pubkey")
-        .map(str::to_owned)
-        .or_else(|| std::env::var("KUKU_RELAY_PUBKEY").ok())
-        .or_else(|| std::env::var("SELF_HOSTED_PUBKEY_HEX").ok())
+    let max_sessions = std::env::var("RELAY_MAX_SESSIONS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(2000);
+    let max_bandwidth_mbps = std::env::var("RELAY_MAX_BANDWIDTH_MBPS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(1000);
+    let auto_update_enabled = std::env::var("RELAY_AUTO_UPDATE")
+        .ok()
+        .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+        .or_else(|| persisted.as_ref().and_then(|p| p.auto_update_enabled))
+        .unwrap_or(true);
+    let cloud_heartbeat_url = std::env::var("CLOUD_HEARTBEAT_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let cloud_heartbeat_token = std::env::var("CLOUD_HEARTBEAT_TOKEN")
+        .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
-    let max_sessions = cli_flag(&args, "--max-sessions")
-        .map(str::to_owned)
-        .or_else(|| std::env::var("RELAY_MAX_SESSIONS").ok())
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-
-    let trust_proxy = has_flag(&args, "--trust-proxy")
-        || std::env::var("RELAY_TRUST_PROXY")
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false);
-
-    let public_ip = cli_flag(&args, "--public-ip")
-        .map(str::to_owned)
-        .or_else(|| std::env::var("RELAY_PUBLIC_IP").ok())
-        .unwrap_or_default();
-
-    let state = RelayState::try_new(RelayConfig {
-        access_key: Some(access_key.clone()),
-        server_pubkey_hex: server_pubkey_hex.clone(),
+    let cfg = RelayServerConfig {
+        official_authority_pubkey_hex,
+        official_node_secret,
+        official_node_cert,
+    };
+    let opts = RelayRuntimeOptions {
         max_sessions,
-        trust_proxy,
-    })
-    .unwrap_or_else(|e| {
-        eprintln!("FATAL: {e}");
+        max_bandwidth_mbps,
+        cloud_heartbeat_url: cloud_heartbeat_url.clone(),
+        cloud_heartbeat_token,
+        binary_version: env!("CARGO_PKG_VERSION").to_owned(),
+        initial_listen_port: initial_port,
+        state_file,
+        auto_update_enabled,
+        test_update_target_exe: None,
+    };
+
+    let state = RelayState::try_new_with_options(cfg, opts).unwrap_or_else(|e| {
+        eprintln!("FATAL official relay configuration: {e}");
         std::process::exit(1);
     });
-
-    let (udp_stop_tx, udp_stop_rx) = tokio::sync::watch::channel(false);
-    let udp_handle = bind_tuned_udp_socket(local_addr)
-        .ok()
-        .map(|udp| spawn_udp_relay(udp, std::sync::Arc::clone(&state), udp_stop_rx));
-    let app = build_router(state);
-    let listener = tokio::net::TcpListener::from_std(std_listener)
-        .expect("failed to convert std listener to tokio listener");
-
-    print_startup_banner(
-        local_addr,
-        &public_ip,
-        public_port_override,
-        &access_key,
-        server_pubkey_hex.as_deref(),
-        max_sessions,
+    let node_id = state.current_cert().node_id;
+    println!(
+        "kuku-relay v{} (official_managed, node_id={node_id}, max_sessions={max_sessions}, max_bw={max_bandwidth_mbps}Mbps, auto_update={auto_update_enabled}, heartbeat={}) listening on {bind_host}:{initial_port}",
+        env!("CARGO_PKG_VERSION"),
+        cloud_heartbeat_url.as_deref().unwrap_or("disabled")
     );
-
-    axum::serve(
-        listener.tap_io(tune_accepted_tcp_stream),
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+    let shutdown_state = Arc::clone(&state);
+    run_dynamic_relay_server(
+        &bind_host,
+        initial_port,
+        state,
+        shutdown_signal(shutdown_state),
     )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        let _ = udp_stop_tx.send(true);
-    })
     .await
     .expect("kuku-relay server error");
-    if let Some(uh) = udp_handle {
-        uh.abort();
-    }
 }

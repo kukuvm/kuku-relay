@@ -1,0 +1,36 @@
+[package]
+name = "kuku-remote"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Cross-platform KRP v1 transport, LAN discovery, RemotePhoneVmControl adapter, and 5-OS shortcut builder"
+
+[dependencies]
+kuku-core.workspace = true
+kuku-apk.workspace = true
+kuku-proto.workspace = true
+flate2.workspace = true
+libc.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+webpki-roots.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+] }
