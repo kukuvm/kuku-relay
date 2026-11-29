@@ -512,6 +512,25 @@ pub enum KrpRpcRequest {
     /// Mobile-only command allowing an authenticated phone/tablet controller on the same account
     /// to remotely sign out a desktop computer's account (`Windows / macOS / Linux`).
     SignOutHostAccount,
+    /// Queries supported OS display resolutions (and original native resolution) for `target_id`.
+    ListDisplayModes {
+        target_id: String,
+    },
+    /// Switches the controlled host's physical/virtual display resolution (`0, 0` = restore original).
+    /// Host automatically restores original resolution when the last remote controller disconnects.
+    SetDisplayResolution {
+        target_id: String,
+        width: u32,
+        height: u32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayResolutionOption {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub is_native: bool,
 }
 
 /// `ch-rpc` response / server-pushed event envelope.
@@ -597,6 +616,16 @@ pub enum KrpRpcMessage {
         offset: u64,
         eof: bool,
         data_base64: String,
+    },
+    DisplayModes {
+        target_id: String,
+        current: (u32, u32),
+        original: (u32, u32),
+        modes: Vec<DisplayResolutionOption>,
+    },
+    SessionKicked {
+        reason_code: String,
+        message: String,
     },
     Error {
         code: String,
