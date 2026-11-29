@@ -860,6 +860,8 @@ pub enum SignalEnvelope {
         device_id: String,
         policy: EntitlementPolicy,
         nodes: Vec<MeshNodeSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network_profile: Option<crate::policy::DynamicNetworkProfile>,
     },
     Heartbeat {
         device_id: String,
@@ -903,6 +905,10 @@ pub enum SignalEnvelope {
     },
     PolicyUpdated {
         policy: EntitlementPolicy,
+    },
+    /// Hot-reloaded transport, P2P race & QoS profile broadcast live to all connected devices.
+    NetworkProfileUpdated {
+        network_profile: crate::policy::DynamicNetworkProfile,
     },
     /// Pushed by `KuKu Cloud` when a mobile phone signs out a desktop device's account remotely.
     RemoteAccountSignOut {
