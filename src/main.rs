@@ -247,9 +247,30 @@ async fn main() {
     });
 
     let (udp_stop_tx, udp_stop_rx) = tokio::sync::watch::channel(false);
-    let udp_handle = bind_tuned_udp_socket(local_addr)
-        .ok()
-        .map(|udp| spawn_udp_relay(udp, std::sync::Arc::clone(&state), udp_stop_rx));
+    #[cfg(unix)]
+    let udp_worker_count: usize = if local_addr.port() > 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4)
+    } else {
+        1
+    };
+    #[cfg(not(unix))]
+    let udp_worker_count: usize = 1;
+    let mut udp_handles = Vec::with_capacity(udp_worker_count);
+    for worker_idx in 0..udp_worker_count {
+        match bind_tuned_udp_socket(local_addr) {
+            Ok(udp) => {
+                udp_handles.push(spawn_udp_relay(
+                    udp,
+                    std::sync::Arc::clone(&state),
+                    udp_stop_rx.clone(),
+                ));
+            }
+            Err(_) if worker_idx > 0 => break,
+            Err(_) => break,
+        }
+    }
     let app = build_router(state);
     let listener = tokio::net::TcpListener::from_std(std_listener)
         .expect("failed to convert std listener to tokio listener");
@@ -273,7 +294,7 @@ async fn main() {
     })
     .await
     .expect("kuku-relay server error");
-    if let Some(uh) = udp_handle {
+    for uh in udp_handles {
         uh.abort();
     }
 }
