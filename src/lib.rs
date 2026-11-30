@@ -366,10 +366,11 @@ pub fn bind_tuned_addr_str_sync(bind_addr: &str) -> std::io::Result<std::net::Tc
     Ok(std_listener)
 }
 
-/// Applies `TCP_NODELAY`, `8 MiB` socket buffers, and `15s` keepalive on every accepted TCP stream.
+/// Applies `TCP_NODELAY`, `DSCP AF41`, `8 MiB` socket buffers, and `15s` keepalive on every accepted TCP stream.
 pub fn tune_accepted_tcp_stream(stream: &mut tokio::net::TcpStream) {
     let _ = stream.set_nodelay(true);
     let sock_ref = socket2::SockRef::from(&*stream);
+    let _ = sock_ref.set_tos_v4(0x88);
     let _ = sock_ref.set_send_buffer_size(SOCKET_BUF_BYTES);
     let _ = sock_ref.set_recv_buffer_size(SOCKET_BUF_BYTES);
     let ka = socket2::TcpKeepalive::new()
@@ -378,7 +379,7 @@ pub fn tune_accepted_tcp_stream(stream: &mut tokio::net::TcpStream) {
     let _ = sock_ref.set_tcp_keepalive(&ka);
 }
 
-/// Binds a companion `16 MiB`-buffered UDP socket on `bind_addr` for `KRP-UDP` datagram forwarding.
+/// Binds a companion `16 MiB`-buffered UDP socket on `bind_addr` (`SO_REUSEPORT` + `DSCP AF41`) for `KRP-UDP` datagram forwarding.
 pub fn bind_tuned_udp_socket(bind_addr: SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
     let domain = if bind_addr.is_ipv6() {
         socket2::Domain::IPV6
@@ -387,6 +388,11 @@ pub fn bind_tuned_udp_socket(bind_addr: SocketAddr) -> std::io::Result<tokio::ne
     };
     let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     let _ = sock.set_reuse_address(true);
+    #[cfg(unix)]
+    let _ = sock.set_reuse_port(true);
+    if !bind_addr.is_ipv6() {
+        let _ = sock.set_tos_v4(0x88);
+    }
     let _ = sock.set_send_buffer_size(16 * 1024 * 1024);
     let _ = sock.set_recv_buffer_size(16 * 1024 * 1024);
     sock.set_nonblocking(true)?;
@@ -550,8 +556,8 @@ pub fn spawn_udp_relay(
                         continue;
                     };
                     handle_one_datagram(&buf[..n], src_addr, &udp, &state, &mut echo_win, &mut echo_cnt);
-                    // Drain up to 63 additional queued datagrams per readiness wakeup without reactor round-trips
-                    for _ in 0..63 {
+                    // Drain up to 127 additional queued datagrams per readiness wakeup without reactor round-trips
+                    for _ in 0..127 {
                         match udp.try_recv_from(&mut buf) {
                             Ok((nb, next_src)) => {
                                 handle_one_datagram(&buf[..nb], next_src, &udp, &state, &mut echo_win, &mut echo_cnt);
