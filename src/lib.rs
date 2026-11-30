@@ -428,6 +428,114 @@ pub fn spawn_udp_relay(
     const PKT_EDGE_ECHO_REQ: u8 = 0x0A;
     const PKT_EDGE_ECHO_RESP: u8 = 0x0B;
 
+    #[inline]
+    fn handle_one_datagram(
+        pkt: &[u8],
+        src_addr: SocketAddr,
+        udp: &tokio::net::UdpSocket,
+        state: &RelayState,
+        echo_win: &mut Instant,
+        echo_cnt: &mut u32,
+    ) {
+        let n = pkt.len();
+        if !(28..=1492).contains(&n) || pkt[0..2] != MAGIC {
+            return;
+        }
+        let kind = pkt[2];
+        let dir = pkt[3];
+
+        if kind == PKT_EDGE_ECHO_REQ && n >= 36 {
+            if echo_win.elapsed() >= Duration::from_secs(1) {
+                *echo_win = Instant::now();
+                *echo_cnt = 0;
+            }
+            if *echo_cnt < 4_000 {
+                *echo_cnt += 1;
+                let mut resp = [0u8; 28];
+                resp[0..2].copy_from_slice(&MAGIC);
+                resp[2] = PKT_EDGE_ECHO_RESP;
+                resp[4..20].copy_from_slice(&pkt[4..20]);
+                resp[20..22].copy_from_slice(&src_addr.port().to_le_bytes());
+                if let std::net::IpAddr::V4(v4) = src_addr.ip() {
+                    resp[3] = 1;
+                    let oct = v4.octets();
+                    resp[22] = oct[0] ^ 0x4B;
+                    resp[23] = oct[1] ^ 0x55;
+                    resp[24] = oct[2] ^ 0xA5;
+                    resp[25] = oct[3] ^ 0x5A;
+                }
+                let _ = udp.try_send_to(&resp, src_addr);
+            }
+            return;
+        }
+
+        let Ok(sid_bytes) = <[u8; 8]>::try_from(&pkt[4..12]) else {
+            return;
+        };
+        let udp_sid = u64::from_le_bytes(sid_bytes);
+        let sidx = (udp_sid as usize) & (SESSION_SHARDS - 1);
+
+        if kind == PKT_RELAY_BIND {
+            if n != 36 {
+                return;
+            }
+            let mut ack_ok = false;
+            let mut migrated = false;
+            if let Ok(mut guard) = state.udp_shards[sidx].write()
+                && let Some(pair) = guard.get_mut(&udp_sid)
+            {
+                if dir == 1 && constant_time_eq(&pkt[20..36], &pair.host_bind_mac) {
+                    if pair.host_addr.is_some_and(|p| p != src_addr) {
+                        migrated = true;
+                    }
+                    pair.host_addr = Some(src_addr);
+                    ack_ok = true;
+                } else if dir == 0 && constant_time_eq(&pkt[20..36], &pair.ctrl_bind_mac) {
+                    if pair.ctrl_addr.is_some_and(|p| p != src_addr) {
+                        migrated = true;
+                    }
+                    pair.ctrl_addr = Some(src_addr);
+                    ack_ok = true;
+                }
+            }
+            if migrated {
+                state.udp_migrations_total.fetch_add(1, Ordering::Relaxed);
+            }
+            if ack_ok {
+                let mut ack = [0u8; 20];
+                ack[0..2].copy_from_slice(&MAGIC);
+                ack[2] = PKT_RELAY_BIND_ACK;
+                ack[3] = if dir == 1 { 0 } else { 1 };
+                ack[4..20].copy_from_slice(&pkt[4..20]);
+                let _ = udp.try_send_to(&ack, src_addr);
+            }
+            return;
+        }
+
+        // Forward-compatible KRP-UDP datagram forwarding (`0x01..=0x3F`, excluding bind/echo control frames)
+        if kind == 0
+            || kind > 0x3F
+            || matches!(kind, PKT_RELAY_BIND_ACK | PKT_EDGE_ECHO_REQ | PKT_EDGE_ECHO_RESP)
+        {
+            return;
+        }
+
+        let dst_opt = state.udp_shards[sidx].read().ok().and_then(|guard| {
+            let pair = guard.get(&udp_sid)?;
+            if dir == 0 && pair.ctrl_addr == Some(src_addr) {
+                pair.host_addr
+            } else if dir == 1 && pair.host_addr == Some(src_addr) {
+                pair.ctrl_addr
+            } else {
+                None
+            }
+        });
+        if let Some(dst) = dst_opt {
+            state.total_bytes_relayed.fetch_add(n as u64, Ordering::Relaxed);
+            let _ = udp.try_send_to(pkt, dst);
+        }
+    }
+
     tokio::spawn(async move {
         let mut buf = [0u8; 2048];
         let mut echo_win = Instant::now();
@@ -438,104 +546,18 @@ pub fn spawn_udp_relay(
                 _ = stop_rx.changed() => break,
                 res = udp.recv_from(&mut buf) => {
                     let Ok((n, src_addr)) = res else {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
                         continue;
                     };
-                    if !(28..=1480).contains(&n) || buf[0..2] != MAGIC {
-                        continue;
-                    }
-                    let kind = buf[2];
-                    let dir = buf[3];
-
-                    if kind == PKT_EDGE_ECHO_REQ && n >= 36 {
-                        if echo_win.elapsed() >= Duration::from_secs(1) {
-                            echo_win = Instant::now();
-                            echo_cnt = 0;
-                        }
-                        if echo_cnt < 1_000 {
-                            echo_cnt += 1;
-                            let mut resp = [0u8; 28];
-                            resp[0..2].copy_from_slice(&MAGIC);
-                            resp[2] = PKT_EDGE_ECHO_RESP;
-                            resp[4..20].copy_from_slice(&buf[4..20]);
-                            resp[20..22].copy_from_slice(&src_addr.port().to_le_bytes());
-                            if let std::net::IpAddr::V4(v4) = src_addr.ip() {
-                                resp[3] = 1;
-                                let oct = v4.octets();
-                                resp[22] = oct[0] ^ 0x4B;
-                                resp[23] = oct[1] ^ 0x55;
-                                resp[24] = oct[2] ^ 0xA5;
-                                resp[25] = oct[3] ^ 0x5A;
+                    handle_one_datagram(&buf[..n], src_addr, &udp, &state, &mut echo_win, &mut echo_cnt);
+                    // Drain up to 63 additional queued datagrams per readiness wakeup without reactor round-trips
+                    for _ in 0..63 {
+                        match udp.try_recv_from(&mut buf) {
+                            Ok((nb, next_src)) => {
+                                handle_one_datagram(&buf[..nb], next_src, &udp, &state, &mut echo_win, &mut echo_cnt);
                             }
-                            let _ = udp.send_to(&resp, src_addr).await;
+                            Err(_) => break,
                         }
-                        continue;
-                    }
-
-                    let Ok(sid_bytes) = <[u8; 8]>::try_from(&buf[4..12]) else {
-                        continue;
-                    };
-                    let udp_sid = u64::from_le_bytes(sid_bytes);
-                    let sidx = (udp_sid as usize) & (SESSION_SHARDS - 1);
-
-                    if kind == PKT_RELAY_BIND {
-                        if n != 36 {
-                            continue;
-                        }
-                        let mut ack_ok = false;
-                        let mut migrated = false;
-                        if let Ok(mut guard) = state.udp_shards[sidx].write()
-                            && let Some(pair) = guard.get_mut(&udp_sid)
-                        {
-                            if dir == 1 && constant_time_eq(&buf[20..36], &pair.host_bind_mac) {
-                                if pair.host_addr.is_some_and(|p| p != src_addr) {
-                                    migrated = true;
-                                }
-                                pair.host_addr = Some(src_addr);
-                                ack_ok = true;
-                            } else if dir == 0 && constant_time_eq(&buf[20..36], &pair.ctrl_bind_mac) {
-                                if pair.ctrl_addr.is_some_and(|p| p != src_addr) {
-                                    migrated = true;
-                                }
-                                pair.ctrl_addr = Some(src_addr);
-                                ack_ok = true;
-                            }
-                        }
-                        if migrated {
-                            state.udp_migrations_total.fetch_add(1, Ordering::Relaxed);
-                        }
-                        if ack_ok {
-                            let mut ack = [0u8; 20];
-                            ack[0..2].copy_from_slice(&MAGIC);
-                            ack[2] = PKT_RELAY_BIND_ACK;
-                            ack[3] = if dir == 1 { 0 } else { 1 };
-                            ack[4..20].copy_from_slice(&buf[4..20]);
-                            let _ = udp.send_to(&ack, src_addr).await;
-                        }
-                        continue;
-                    }
-
-                    // Forward-compatible KRP-UDP datagram forwarding (`0x01..=0x3F`, excluding bind/echo control frames)
-                    if kind == 0
-                        || kind > 0x3F
-                        || matches!(kind, PKT_RELAY_BIND_ACK | PKT_EDGE_ECHO_REQ | PKT_EDGE_ECHO_RESP)
-                    {
-                        continue;
-                    }
-
-                    let dst_opt = state.udp_shards[sidx].read().ok().and_then(|guard| {
-                        let pair = guard.get(&udp_sid)?;
-                        if dir == 0 && pair.ctrl_addr == Some(src_addr) {
-                            pair.host_addr
-                        } else if dir == 1 && pair.host_addr == Some(src_addr) {
-                            pair.ctrl_addr
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(dst) = dst_opt {
-                        state.total_bytes_relayed.fetch_add(n as u64, Ordering::Relaxed);
-                        let _ = udp.send_to(&buf[..n], dst).await;
                     }
                 }
             }
@@ -1327,6 +1349,7 @@ async fn pump_one_way(
 ) {
     let mut ping_iv = tokio::time::interval(Duration::from_secs(25));
     ping_iv.tick().await;
+    let mut write_timer = Box::pin(tokio::time::sleep(WRITE_TIMEOUT));
 
     loop {
         tokio::select! {
@@ -1343,50 +1366,41 @@ async fn pump_one_way(
                     }
                     ControlFlow::Continue(None) => {}
                     ControlFlow::Continue(Some(first_out)) => {
-                        if tokio::time::timeout(WRITE_TIMEOUT, tx.feed(first_out))
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                            .is_none()
-                        {
-                            break;
-                        }
+                        write_timer.as_mut().reset(tokio::time::Instant::now() + WRITE_TIMEOUT);
                         let mut should_exit = false;
                         let mut send_close = false;
-                        for _ in 0..31 {
-                            let Some(ready) = rx.next().now_or_never() else {
-                                break;
-                            };
-                            let Some(Ok(next_m)) = ready else {
-                                should_exit = true;
-                                break;
-                            };
-                            match map_zero_copy_msg(next_m, &state) {
-                                ControlFlow::Break(()) => {
-                                    send_close = true;
-                                    should_exit = true;
-                                    break;
-                                }
-                                ControlFlow::Continue(Some(out_m)) => {
-                                    if tokio::time::timeout(WRITE_TIMEOUT, tx.feed(out_m))
-                                        .await
-                                        .ok()
-                                        .and_then(Result::ok)
-                                        .is_none()
-                                    {
+                        let batch_ok = {
+                            let batch_fut = async {
+                                tx.feed(first_out).await.map_err(|_| ())?;
+                                for _ in 0..31 {
+                                    let Some(ready) = rx.next().now_or_never() else {
+                                        break;
+                                    };
+                                    let Some(Ok(next_m)) = ready else {
                                         should_exit = true;
                                         break;
+                                    };
+                                    match map_zero_copy_msg(next_m, &state) {
+                                        ControlFlow::Break(()) => {
+                                            send_close = true;
+                                            should_exit = true;
+                                            break;
+                                        }
+                                        ControlFlow::Continue(Some(out_m)) => {
+                                            tx.feed(out_m).await.map_err(|_| ())?;
+                                        }
+                                        ControlFlow::Continue(None) => {}
                                     }
                                 }
-                                ControlFlow::Continue(None) => {}
+                                tx.flush().await.map_err(|_| ())
+                            };
+                            tokio::select! {
+                                biased;
+                                res = batch_fut => res.is_ok(),
+                                _ = write_timer.as_mut() => false,
                             }
-                        }
-                        if tokio::time::timeout(WRITE_TIMEOUT, tx.flush())
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                            .is_none()
-                        {
+                        };
+                        if !batch_ok {
                             break;
                         }
                         if send_close {
