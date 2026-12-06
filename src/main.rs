@@ -1,23 +1,108 @@
 #![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 
 use axum::serve::ListenerExt;
 use kuku_relay::{
-    PROTOCOL_VERSION, RelayConfig, RelayState, bind_random_high_port_sync,
+    ContributedRelayConfig, PROTOCOL_VERSION, RelayConfig, RelayState, bind_random_high_port_sync,
     bind_tuned_addr_str_sync, bind_tuned_udp_socket, build_router, detect_primary_local_ip,
-    generate_access_key, generate_ed25519_keypair, spawn_udp_relay, tune_accepted_tcp_stream,
-    validate_access_key,
+    enroll_contributed_node, generate_access_key, generate_ed25519_keypair,
+    load_contributed_credentials, save_contributed_credentials, spawn_contributed_cloud_workers,
+    spawn_udp_relay, tune_accepted_tcp_stream, validate_access_key,
 };
 
 fn cli_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.windows(2)
         .find(|w| w[0] == flag)
-        .map(|w| w[1].as_str())
+        .map(|w| w[1].trim())
+        .filter(|s| !s.is_empty())
 }
 
 fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StartupModePlan {
+    force_self_hosted: bool,
+    allow_env_contributed: bool,
+    enroll_token_opt: Option<String>,
+    cloud_url: String,
+    state_file_opt: Option<PathBuf>,
+}
+
+fn resolve_startup_mode<F>(
+    args: &[String],
+    get_env: F,
+    default_state_path: &Path,
+) -> Result<StartupModePlan, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let cli_self_hosted = has_flag(args, "--self-hosted");
+    let cli_enroll_token = cli_flag(args, "--enroll-token").map(str::to_owned);
+    if cli_self_hosted && cli_enroll_token.is_some() {
+        return Err("--self-hosted and --enroll-token cannot be used together".into());
+    }
+
+    let cli_has_key = cli_flag(args, "--key")
+        .or_else(|| cli_flag(args, "--access-key"))
+        .or_else(|| cli_flag(args, "-k"))
+        .is_some();
+
+    let env_mode = get_env("RELAY_MODE")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let force_self_hosted = cli_self_hosted
+        || (cli_enroll_token.is_none()
+            && matches!(env_mode.as_str(), "self-hosted" | "self_hosted"));
+
+    if force_self_hosted {
+        return Ok(StartupModePlan {
+            force_self_hosted: true,
+            allow_env_contributed: false,
+            enroll_token_opt: None,
+            cloud_url: "https://control-remote.kukuvm.com".to_owned(),
+            state_file_opt: None,
+        });
+    }
+
+    let enroll_token_opt = cli_enroll_token
+        .or_else(|| get_env("KUKU_ENROLL_TOKEN"))
+        .or_else(|| get_env("KUKU_ENROLLMENT_TOKEN"));
+
+    let cloud_url = cli_flag(args, "--cloud-url")
+        .map(str::to_owned)
+        .or_else(|| get_env("KUKU_CLOUD_URL"))
+        .or_else(|| get_env("KUKU_CLOUD_BASE_URL"))
+        .unwrap_or_else(|| "https://control-remote.kukuvm.com".to_owned());
+
+    let state_file_opt = cli_flag(args, "--state-file")
+        .map(PathBuf::from)
+        .or_else(|| get_env("RELAY_STATE_FILE").map(PathBuf::from))
+        .or_else(|| {
+            if enroll_token_opt.is_some() || (!cli_has_key && default_state_path.is_file()) {
+                Some(default_state_path.to_path_buf())
+            } else {
+                None
+            }
+        });
+
+    Ok(StartupModePlan {
+        force_self_hosted: false,
+        allow_env_contributed: !cli_has_key,
+        enroll_token_opt,
+        cloud_url,
+        state_file_opt,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -120,6 +205,78 @@ fn print_startup_banner(
     println!();
 }
 
+fn print_contributed_startup_banner(
+    bind_addr: SocketAddr,
+    public_host: &str,
+    public_port_override: Option<u16>,
+    contrib: &ContributedRelayConfig,
+    max_sessions: usize,
+) {
+    let listen_port = bind_addr.port();
+    let external_port = public_port_override.filter(|&p| p > 0).unwrap_or(listen_port);
+    let display_ip = match public_host.trim() {
+        "" | "0.0.0.0" | "::" => detect_primary_local_ip(),
+        other => other.to_owned(),
+    };
+    let sessions_label = if max_sessions == 0 {
+        "Unlimited".to_owned()
+    } else {
+        max_sessions.to_string()
+    };
+
+    println!();
+    println!("========================================================================");
+    println!(
+        "  KuKu Relay v{} - Community Contributed Pool Ready",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!("========================================================================");
+    println!();
+    println!("  Mode            : Open-Source Community Contributed Node");
+    println!("  Auto-Update     : Permanently Disabled (Zero Self-Update Code)");
+    println!("  Node ID         : {}", contrib.node_id);
+    println!("  Listen Address  : {bind_addr} (Public: {display_ip}:{external_port})");
+    println!("  Max Bandwidth   : {} Mbps", contrib.max_bandwidth_mbps);
+    println!("  Session Limit   : {sessions_label}");
+    println!("  Heartbeat URL   : {}", contrib.heartbeat_url);
+    println!("  Health Check    : http://{display_ip}:{external_port}/healthz");
+    println!();
+    println!("========================================================================");
+    println!();
+}
+
+fn load_env_contributed_config_from<F>(default_port: u16, get_env: F) -> Option<ContributedRelayConfig>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let ticket_secret = get_env("OFFICIAL_NODE_SECRET").filter(|s| s.len() >= 8)?;
+    let cert_raw = get_env("OFFICIAL_NODE_CERT_JSON")?;
+    let cert_trimmed = cert_raw.trim().trim_matches('\'');
+    let cert_json: serde_json::Value = serde_json::from_str(cert_trimmed).ok()?;
+    let node_id = cert_json
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())?
+        .to_owned();
+    let authority_pubkey_hex = get_env("OFFICIAL_AUTHORITY_PUBKEY_HEX").unwrap_or_default();
+    let heartbeat_url = get_env("CLOUD_HEARTBEAT_URL")?;
+    let heartbeat_token = get_env("CLOUD_HEARTBEAT_TOKEN")?;
+    let max_bandwidth_mbps = get_env("RELAY_MAX_BANDWIDTH_MBPS")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&b| b > 0)
+        .unwrap_or(1_000);
+    Some(ContributedRelayConfig {
+        node_id,
+        authority_pubkey_hex,
+        ticket_secret,
+        cert_json,
+        heartbeat_url,
+        heartbeat_token,
+        listen_port: default_port,
+        max_bandwidth_mbps,
+    })
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -130,7 +287,11 @@ async fn main() {
                --port, -p <PORT>        TCP/UDP listen port (or RELAY_PORT; default: random 10000-50000)\n  \
                --public-port <PORT>     External NAT mapped port shown in Server URL (or RELAY_PUBLIC_PORT)\n  \
                --bind <HOST:PORT>       Explicit bind address (overrides --port)\n  \
-               --key, --access-key, -k  Shared Access Key >= 8 chars (or KUKU_RELAY_KEY / SELF_HOSTED_ACCESS_KEY)\n  \
+               --key, --access-key, -k  Shared Access Key >= 8 chars (Private Self-Hosted Mode)\n  \
+               --self-hosted            Force Private Self-Hosted Mode (or RELAY_MODE=self-hosted; ignores contributed state)\n  \
+               --enroll-token <TOKEN>   Single-use KuKu Cloud enrollment token (or KUKU_ENROLL_TOKEN / KUKU_ENROLLMENT_TOKEN)\n  \
+               --cloud-url <URL>        Control plane URL for --enroll-token (or KUKU_CLOUD_URL / KUKU_CLOUD_BASE_URL)\n  \
+               --state-file <PATH>      Credentials persistence path for Contributed Mode (or RELAY_STATE_FILE)\n  \
                --public-ip <HOST>       Public IP or domain displayed in connection summary (or RELAY_PUBLIC_IP)\n  \
                --pubkey <HEX>           Optional 64-hex Ed25519 public key fingerprint (or KUKU_RELAY_PUBKEY)\n  \
                --max-sessions <N>       Optional concurrent session ceiling (0 = unlimited, default: 0)\n  \
@@ -161,27 +322,48 @@ async fn main() {
     #[cfg(target_os = "linux")]
     tune_linux_kernel_net();
 
-    let host = std::env::var("RELAY_HOST").unwrap_or_else(|_| "0.0.0.0".to_owned());
+    let host = non_empty_env("RELAY_HOST").unwrap_or_else(|| "0.0.0.0".to_owned());
     let explicit_port = cli_flag(&args, "--port")
         .or_else(|| cli_flag(&args, "-p"))
         .map(str::to_owned)
-        .or_else(|| std::env::var("RELAY_PORT").ok())
-        .or_else(|| std::env::var("PORT").ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+        .or_else(|| non_empty_env("RELAY_PORT"))
+        .or_else(|| non_empty_env("PORT"));
 
     let public_port_override = cli_flag(&args, "--public-port")
         .map(str::to_owned)
-        .or_else(|| std::env::var("RELAY_PUBLIC_PORT").ok())
-        .and_then(|s| s.trim().parse::<u16>().ok())
+        .or_else(|| non_empty_env("RELAY_PUBLIC_PORT"))
+        .and_then(|s| s.parse::<u16>().ok())
         .filter(|&p| p > 0);
+
+    let mode_plan =
+        resolve_startup_mode(&args, non_empty_env, Path::new("./kuku-relay-contributed.json"))
+            .unwrap_or_else(|e| {
+                eprintln!("FATAL: {e}");
+                std::process::exit(1);
+            });
+
+    let saved_contrib = if mode_plan.force_self_hosted {
+        None
+    } else {
+        mode_plan
+            .state_file_opt
+            .as_deref()
+            .and_then(load_contributed_credentials)
+    };
+
+    let effective_port = explicit_port.or_else(|| {
+        saved_contrib
+            .as_ref()
+            .filter(|c| c.listen_port > 0)
+            .map(|c| c.listen_port.to_string())
+    });
 
     let std_listener = if let Some(bind_arg) = cli_flag(&args, "--bind") {
         bind_tuned_addr_str_sync(bind_arg).unwrap_or_else(|e| {
             eprintln!("FATAL: failed to bind {bind_arg}: {e}");
             std::process::exit(1);
         })
-    } else if let Some(port_str) = explicit_port {
+    } else if let Some(port_str) = effective_port {
         let bind_addr = format!("{host}:{port_str}");
         bind_tuned_addr_str_sync(&bind_addr).unwrap_or_else(|e| {
             eprintln!("FATAL: failed to bind {bind_addr}: {e}");
@@ -197,92 +379,125 @@ async fn main() {
         .local_addr()
         .expect("failed to query bound address");
 
-    let raw_key = cli_flag(&args, "--key")
-        .or_else(|| cli_flag(&args, "--access-key"))
-        .or_else(|| cli_flag(&args, "-k"))
-        .map(str::to_owned)
-        .or_else(|| std::env::var("KUKU_RELAY_KEY").ok())
-        .or_else(|| std::env::var("SELF_HOSTED_ACCESS_KEY").ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(generate_access_key);
-
-    let access_key = validate_access_key(Some(&raw_key)).unwrap_or_else(|e| {
-        eprintln!("FATAL: {e}");
-        std::process::exit(1);
-    });
-
     let server_pubkey_hex = cli_flag(&args, "--pubkey")
         .map(str::to_owned)
-        .or_else(|| std::env::var("KUKU_RELAY_PUBKEY").ok())
-        .or_else(|| std::env::var("SELF_HOSTED_PUBKEY_HEX").ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+        .or_else(|| non_empty_env("KUKU_RELAY_PUBKEY"))
+        .or_else(|| non_empty_env("SELF_HOSTED_PUBKEY_HEX"));
 
     let max_sessions = cli_flag(&args, "--max-sessions")
         .map(str::to_owned)
-        .or_else(|| std::env::var("RELAY_MAX_SESSIONS").ok())
-        .and_then(|s| s.trim().parse::<usize>().ok())
+        .or_else(|| non_empty_env("RELAY_MAX_SESSIONS"))
+        .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
 
     let trust_proxy = has_flag(&args, "--trust-proxy")
-        || std::env::var("RELAY_TRUST_PROXY")
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        || non_empty_env("RELAY_TRUST_PROXY")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
 
     let public_ip = cli_flag(&args, "--public-ip")
         .map(str::to_owned)
-        .or_else(|| std::env::var("RELAY_PUBLIC_IP").ok())
+        .or_else(|| non_empty_env("RELAY_PUBLIC_IP"))
         .unwrap_or_default();
 
+    let contributed_cfg_opt = if mode_plan.force_self_hosted {
+        None
+    } else if let Some(saved) = saved_contrib {
+        Some(saved)
+    } else if mode_plan.allow_env_contributed
+        && let Some(env_cfg) = load_env_contributed_config_from(local_addr.port(), non_empty_env)
+    {
+        Some(env_cfg)
+    } else if let Some(ref enroll_token) = mode_plan.enroll_token_opt {
+        let advertise_port = public_port_override.unwrap_or_else(|| local_addr.port());
+        let detected_ip = if public_ip.trim().is_empty() {
+            detect_primary_local_ip()
+        } else {
+            public_ip.trim().to_owned()
+        };
+        let enrolled = enroll_contributed_node(
+            &mode_plan.cloud_url,
+            enroll_token,
+            &detected_ip,
+            advertise_port,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("FATAL: community relay enrollment failed: {e}");
+            std::process::exit(1);
+        });
+        if let Some(ref sf) = mode_plan.state_file_opt
+            && let Err(e) = save_contributed_credentials(sf, &enrolled)
+        {
+            eprintln!(
+                "WARN: failed to persist enrolled credentials to {}: {e}",
+                sf.display()
+            );
+        }
+        Some(enrolled)
+    } else {
+        None
+    };
+
+    let access_key_opt = if contributed_cfg_opt.is_some() {
+        None
+    } else {
+        let raw_key = cli_flag(&args, "--key")
+            .or_else(|| cli_flag(&args, "--access-key"))
+            .or_else(|| cli_flag(&args, "-k"))
+            .map(str::to_owned)
+            .or_else(|| non_empty_env("KUKU_RELAY_KEY"))
+            .or_else(|| non_empty_env("SELF_HOSTED_ACCESS_KEY"))
+            .unwrap_or_else(generate_access_key);
+
+        Some(validate_access_key(Some(&raw_key)).unwrap_or_else(|e| {
+            eprintln!("FATAL: {e}");
+            std::process::exit(1);
+        }))
+    };
+
     let state = RelayState::try_new(RelayConfig {
-        access_key: Some(access_key.clone()),
+        access_key: access_key_opt.clone(),
         server_pubkey_hex: server_pubkey_hex.clone(),
         max_sessions,
         trust_proxy,
+        contributed: contributed_cfg_opt.clone(),
     })
     .unwrap_or_else(|e| {
         eprintln!("FATAL: {e}");
         std::process::exit(1);
     });
 
-    let (udp_stop_tx, udp_stop_rx) = tokio::sync::watch::channel(false);
-    #[cfg(unix)]
-    let udp_worker_count: usize = if local_addr.port() > 0 {
-        std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 8))
-            .unwrap_or(4)
-    } else {
-        1
-    };
-    #[cfg(not(unix))]
-    let udp_worker_count: usize = 1;
-    let mut udp_handles = Vec::with_capacity(udp_worker_count);
-    for worker_idx in 0..udp_worker_count {
-        match bind_tuned_udp_socket(local_addr) {
-            Ok(udp) => {
-                udp_handles.push(spawn_udp_relay(
-                    udp,
-                    std::sync::Arc::clone(&state),
-                    udp_stop_rx.clone(),
-                ));
-            }
-            Err(_) if worker_idx > 0 => break,
-            Err(_) => break,
-        }
+    if contributed_cfg_opt.is_some() {
+        spawn_contributed_cloud_workers(std::sync::Arc::clone(&state), local_addr.port());
     }
+
+    let (udp_stop_tx, udp_stop_rx) = tokio::sync::watch::channel(false);
+    let udp_handle = bind_tuned_udp_socket(local_addr)
+        .ok()
+        .map(|udp| spawn_udp_relay(udp, std::sync::Arc::clone(&state), udp_stop_rx));
     let app = build_router(state);
     let listener = tokio::net::TcpListener::from_std(std_listener)
         .expect("failed to convert std listener to tokio listener");
 
-    print_startup_banner(
-        local_addr,
-        &public_ip,
-        public_port_override,
-        &access_key,
-        server_pubkey_hex.as_deref(),
-        max_sessions,
-    );
+    if let Some(ref contrib) = contributed_cfg_opt {
+        print_contributed_startup_banner(
+            local_addr,
+            &public_ip,
+            public_port_override,
+            contrib,
+            max_sessions,
+        );
+    } else if let Some(ref access_key) = access_key_opt {
+        print_startup_banner(
+            local_addr,
+            &public_ip,
+            public_port_override,
+            access_key,
+            server_pubkey_hex.as_deref(),
+            max_sessions,
+        );
+    }
 
     axum::serve(
         listener.tap_io(tune_accepted_tcp_stream),
@@ -294,7 +509,94 @@ async fn main() {
     })
     .await
     .expect("kuku-relay server error");
-    for uh in udp_handles {
+    if let Some(uh) = udp_handle {
         uh.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn vec_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn self_hosted_flag_and_relay_mode_ignore_contributed_state_and_env() {
+        let mut env_map = HashMap::new();
+        env_map.insert(
+            "RELAY_STATE_FILE".to_owned(),
+            "/var/lib/kuku-relay/contributed-state.json".to_owned(),
+        );
+        env_map.insert("KUKU_ENROLL_TOKEN".to_owned(), "enroll_tok_123456".to_owned());
+        env_map.insert(
+            "OFFICIAL_NODE_SECRET".to_owned(),
+            "secret-from-env-12345".to_owned(),
+        );
+
+        let plan_cli = resolve_startup_mode(
+            &vec_args(&["kuku-relay", "--self-hosted", "--key", "my-private-key-123"]),
+            |k| env_map.get(k).cloned(),
+            Path::new("/nonexistent/contributed.json"),
+        )
+        .unwrap();
+        assert!(plan_cli.force_self_hosted);
+        assert!(!plan_cli.allow_env_contributed);
+        assert!(plan_cli.state_file_opt.is_none());
+        assert!(plan_cli.enroll_token_opt.is_none());
+
+        env_map.insert("RELAY_MODE".to_owned(), "self-hosted".to_owned());
+        let plan_env = resolve_startup_mode(
+            &vec_args(&["kuku-relay"]),
+            |k| env_map.get(k).cloned(),
+            Path::new("/nonexistent/contributed.json"),
+        )
+        .unwrap();
+        assert!(plan_env.force_self_hosted);
+        assert!(!plan_env.allow_env_contributed);
+        assert!(plan_env.state_file_opt.is_none());
+        assert!(plan_env.enroll_token_opt.is_none());
+
+        // Passing both --self-hosted and --enroll-token on CLI must fail fast
+        assert!(
+            resolve_startup_mode(
+                &vec_args(&["kuku-relay", "--self-hosted", "--enroll-token", "tok_12345678"]),
+                |_| None,
+                Path::new("/nonexistent/contributed.json"),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_env_aliases_kuku_enrollment_token_and_cloud_base_url_work() {
+        let mut env_map = HashMap::new();
+        env_map.insert(
+            "KUKU_ENROLLMENT_TOKEN".to_owned(),
+            "legacy_enroll_token_9999".to_owned(),
+        );
+        env_map.insert(
+            "KUKU_CLOUD_BASE_URL".to_owned(),
+            "https://staging-control.kukuvm.com".to_owned(),
+        );
+
+        let plan = resolve_startup_mode(
+            &vec_args(&["kuku-relay"]),
+            |k| env_map.get(k).cloned(),
+            Path::new("./kuku-relay-contributed.json"),
+        )
+        .unwrap();
+        assert!(!plan.force_self_hosted);
+        assert_eq!(
+            plan.enroll_token_opt.as_deref(),
+            Some("legacy_enroll_token_9999")
+        );
+        assert_eq!(plan.cloud_url, "https://staging-control.kukuvm.com");
+        assert_eq!(
+            plan.state_file_opt.as_deref(),
+            Some(Path::new("./kuku-relay-contributed.json"))
+        );
     }
 }
