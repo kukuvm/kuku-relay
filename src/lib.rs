@@ -14,7 +14,8 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,6 +42,9 @@ pub const RANDOM_PORT_MIN: u16 = 10_000;
 pub const RANDOM_PORT_MAX: u16 = 50_000;
 pub const MIN_ACCESS_KEY_LEN: usize = 8;
 pub const MAX_ACCESS_KEY_LEN: usize = 256;
+pub const MIN_ENROLL_TOKEN_LEN: usize = 8;
+pub const MAX_ENROLL_TOKEN_LEN: usize = 256;
+pub const MAX_TICKET_EXP_HORIZON_MS: u64 = 600_000;
 
 const SESSION_SHARDS: usize = 64;
 const PEER_SHARDS: usize = 16;
@@ -52,26 +56,67 @@ const IP_AUTH_FAIL_LIMIT: u32 = 12;
 const SOCKET_BUF_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 const DIAG_MAX_BYTES: usize = 32 * 1024 * 1024;
+const CONTRIB_DIAG_MAX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_JTI_PER_SHARD: usize = 16_384;
+
+pub fn split_substream_sid(clean_sid: &str) -> (&str, Option<&str>) {
+    if let Some(base) = clean_sid.strip_suffix("__media")
+        && !base.is_empty()
+    {
+        return (base, Some("media"));
+    }
+    if let Some((base, idx_s)) = clean_sid.rsplit_once("__media_")
+        && !base.is_empty()
+        && idx_s.parse::<u8>().is_ok_and(|i| i < 16)
+    {
+        return (base, Some(&clean_sid[base.len() + 2..]));
+    }
+    if let Some(base) = clean_sid.strip_suffix("__raw")
+        && !base.is_empty()
+    {
+        return (base, Some("raw"));
+    }
+    if let Some((base, idx_s)) = clean_sid.rsplit_once("__raw_")
+        && !base.is_empty()
+        && idx_s.parse::<u8>().is_ok_and(|i| i < 16)
+    {
+        return (base, Some(&clean_sid[base.len() + 2..]));
+    }
+    (clean_sid, None)
+}
+
+pub fn primary_base_session_id(clean_sid: &str) -> Option<&str> {
+    let (base, tag) = split_substream_sid(clean_sid);
+    tag.map(|_| base)
+}
 
 pub fn is_substream_session_id(clean_sid: &str) -> bool {
-    if let Some(base) = clean_sid.strip_suffix("__media") {
-        return !base.is_empty();
-    }
-    if let Some((base, idx_s)) = clean_sid.rsplit_once("__media_") {
-        return !base.is_empty() && idx_s.parse::<u8>().is_ok_and(|i| i < 16);
-    }
-    if let Some(base) = clean_sid.strip_suffix("__raw") {
-        return !base.is_empty();
-    }
-    if let Some((base, idx_s)) = clean_sid.rsplit_once("__raw_") {
-        return !base.is_empty() && idx_s.parse::<u8>().is_ok_and(|i| i < 16);
-    }
-    false
+    primary_base_session_id(clean_sid).is_some()
+}
+
+fn default_contrib_max_bw() -> u32 {
+    1_000
+}
+
+/// Credentials for running `kuku-relay` in transparent open-source Community Contributed Mode
+/// (`auto_update_enabled` is permanently absent/false — zero remote binary replacement code!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContributedRelayConfig {
+    pub node_id: String,
+    pub authority_pubkey_hex: String,
+    pub ticket_secret: String,
+    pub cert_json: serde_json::Value,
+    pub heartbeat_url: String,
+    pub heartbeat_token: String,
+    #[serde(default)]
+    pub listen_port: u16,
+    #[serde(default = "default_contrib_max_bw")]
+    pub max_bandwidth_mbps: u32,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct RelayConfig {
-    /// Mandatory shared Access Key (`>= 8` chars) protecting relay and discovery routes.
+    /// Mandatory shared Access Key (`>= 8` chars) in Private Self-Hosted Mode (`contributed == None`).
     pub access_key: Option<String>,
     /// Optional 64-hex Ed25519 public key fingerprint advertised on `/healthz` and `/whoami`.
     pub server_pubkey_hex: Option<String>,
@@ -79,12 +124,98 @@ pub struct RelayConfig {
     pub max_sessions: usize,
     /// Honor `X-Forwarded-For` / `X-Real-IP` from private reverse proxies (`false` by default).
     pub trust_proxy: bool,
+    /// When `Some`, switches from shared Access Key mode to Community Contributed Pool mode
+    /// (HMAC-SHA256 per-session tickets + JTI anti-replay + 5s heartbeat + 15s slice metering).
+    pub contributed: Option<ContributedRelayConfig>,
 }
 
+type PendingPeerBundle = (WebSocket, String, u64);
+
 struct PendingSession {
-    host_slot: Option<oneshot::Sender<WebSocket>>,
-    controller_ws: Option<WebSocket>,
+    host_slot: Option<(oneshot::Sender<PendingPeerBundle>, String, u64)>,
+    controller_ws: Option<PendingPeerBundle>,
     created_at_ms: u64,
+}
+
+/// Lock-free cross-lane (`WS` + `__media_*` + `__raw_*` + `KRP-UDP`) session byte meter.
+pub struct SessionMeterEntry {
+    pub base_sid: String,
+    pub ctrl_to_host_bytes: AtomicU64,
+    pub host_to_ctrl_bytes: AtomicU64,
+    reserved_bytes: AtomicU64,
+    pub last_reported_total: AtomicU64,
+    pub granted_limit_bytes: AtomicU64,
+    pub quota_exhausted: AtomicBool,
+    pub slice_seq: AtomicU32,
+    pub active_pipes: AtomicU32,
+    pub started_at_ms: u64,
+    pub report_lock: AsyncMutex<()>,
+}
+
+impl SessionMeterEntry {
+    pub fn new(base_sid: String, initial_grant: u64) -> Self {
+        Self {
+            base_sid,
+            ctrl_to_host_bytes: AtomicU64::new(0),
+            host_to_ctrl_bytes: AtomicU64::new(0),
+            reserved_bytes: AtomicU64::new(0),
+            last_reported_total: AtomicU64::new(0),
+            granted_limit_bytes: AtomicU64::new(initial_grant),
+            quota_exhausted: AtomicBool::new(false),
+            slice_seq: AtomicU32::new(0),
+            active_pipes: AtomicU32::new(0),
+            started_at_ms: now_epoch_ms(),
+            report_lock: AsyncMutex::new(()),
+        }
+    }
+
+    #[inline]
+    pub fn total_bytes(&self) -> u64 {
+        self.ctrl_to_host_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(self.host_to_ctrl_bytes.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn would_exceed_hard_quota(&self, add_bytes: u64) -> bool {
+        if self.quota_exhausted.load(Ordering::Relaxed) {
+            return true;
+        }
+        let lim = self.granted_limit_bytes.load(Ordering::Relaxed);
+        lim > 0 && self.total_bytes().saturating_add(add_bytes) > lim
+    }
+
+    #[inline]
+    pub fn is_over_hard_quota(&self) -> bool {
+        self.would_exceed_hard_quota(1)
+    }
+
+    /// Atomically checks `would_exceed_hard_quota(add_bytes)` across all concurrent lanes and
+    /// records `add_bytes` only if the post-frame total stays within `granted_limit_bytes`.
+    #[inline]
+    pub fn try_record_relayed_bytes(&self, add_bytes: u64, is_ctrl_to_host: bool) -> bool {
+        if self.would_exceed_hard_quota(add_bytes) {
+            return false;
+        }
+        let lim = self.granted_limit_bytes.load(Ordering::Relaxed);
+        if lim > 0 {
+            let prev = self.reserved_bytes.fetch_add(add_bytes, Ordering::Relaxed);
+            if prev.saturating_add(add_bytes) > lim {
+                self.reserved_bytes.fetch_sub(add_bytes, Ordering::Relaxed);
+                return false;
+            }
+        } else {
+            self.reserved_bytes.fetch_add(add_bytes, Ordering::Relaxed);
+        }
+        if is_ctrl_to_host {
+            self.ctrl_to_host_bytes
+                .fetch_add(add_bytes, Ordering::Relaxed);
+        } else {
+            self.host_to_ctrl_bytes
+                .fetch_add(add_bytes, Ordering::Relaxed);
+        }
+        true
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -141,6 +272,7 @@ struct UdpSessionPair {
     ctrl_bind_mac: [u8; 16],
     host_addr: Option<SocketAddr>,
     ctrl_addr: Option<SocketAddr>,
+    meter: Option<Arc<SessionMeterEntry>>,
 }
 
 struct PendingStreamPipe {
@@ -157,12 +289,21 @@ pub struct RelayState {
     trust_proxy: bool,
     pub active_sessions: AtomicUsize,
     pub total_bytes_relayed: AtomicU64,
+    pub rx_bytes_total: AtomicU64,
+    pub tx_bytes_total: AtomicU64,
     pub udp_migrations_total: AtomicU64,
+    pub draining: AtomicBool,
+    pub live_cert_json: RwLock<serde_json::Value>,
+    pub started_at: Instant,
     session_shards: Vec<AsyncMutex<HashMap<String, VecDeque<PendingSession>>>>,
     stream_shards: Vec<AsyncMutex<HashMap<String, VecDeque<PendingStreamPipe>>>>,
+    #[allow(clippy::type_complexity)]
+    substream_cancel_shards: Vec<RwLock<HashMap<String, (watch::Sender<bool>, u64)>>>,
     udp_shards: Vec<RwLock<HashMap<u64, UdpSessionPair>>>,
     peer_shards: Vec<AsyncMutex<HashMap<String, PeerSummary>>>,
     ip_auth_shards: Vec<AsyncMutex<HashMap<String, (u32, Instant)>>>,
+    jti_shards: Vec<AsyncMutex<HashMap<String, u64>>>,
+    meter_shards: Vec<RwLock<HashMap<String, Arc<SessionMeterEntry>>>>,
 }
 
 fn hash_shard(key: &str, count: usize) -> usize {
@@ -205,17 +346,42 @@ fn sha256_bytes(input: &[u8]) -> [u8; 32] {
 
 impl RelayState {
     pub fn try_new(mut config: RelayConfig) -> Result<Arc<Self>, String> {
-        let clean_key = validate_access_key(config.access_key.as_deref())?;
-        let expected_key_sha256 = sha256_bytes(clean_key.as_bytes());
-        config.access_key = Some(clean_key.clone());
+        let (clean_key, expected_key_sha256) = if let Some(ref contrib) = config.contributed {
+            if contrib.node_id.trim().is_empty() || contrib.ticket_secret.trim().len() < 8 {
+                return Err("ContributedRelayConfig requires non-empty node_id and ticket_secret (>= 8 chars)".into());
+            }
+            if config.server_pubkey_hex.is_none()
+                && let Some(pk) = contrib
+                    .cert_json
+                    .get("node_pubkey_hex")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            {
+                config.server_pubkey_hex = Some(pk.to_owned());
+            }
+            (String::new(), [0u8; 32])
+        } else {
+            let k = validate_access_key(config.access_key.as_deref())?;
+            let h = sha256_bytes(k.as_bytes());
+            config.access_key = Some(k.clone());
+            (k, h)
+        };
         let max_sessions = config.max_sessions;
         let trust_proxy = config.trust_proxy;
+        let initial_cert_json = config
+            .contributed
+            .as_ref()
+            .map(|c| c.cert_json.clone())
+            .unwrap_or(serde_json::Value::Null);
 
         let session_shards = (0..SESSION_SHARDS)
             .map(|_| AsyncMutex::new(HashMap::new()))
             .collect();
         let stream_shards = (0..SESSION_SHARDS)
             .map(|_| AsyncMutex::new(HashMap::new()))
+            .collect();
+        let substream_cancel_shards = (0..SESSION_SHARDS)
+            .map(|_| RwLock::new(HashMap::new()))
             .collect();
         let udp_shards = (0..SESSION_SHARDS)
             .map(|_| RwLock::new(HashMap::new()))
@@ -226,6 +392,12 @@ impl RelayState {
         let ip_auth_shards = (0..SESSION_SHARDS)
             .map(|_| AsyncMutex::new(HashMap::new()))
             .collect();
+        let jti_shards = (0..SESSION_SHARDS)
+            .map(|_| AsyncMutex::new(HashMap::new()))
+            .collect();
+        let meter_shards = (0..SESSION_SHARDS)
+            .map(|_| RwLock::new(HashMap::new()))
+            .collect();
 
         let state = Arc::new(Self {
             config,
@@ -235,12 +407,20 @@ impl RelayState {
             trust_proxy,
             active_sessions: AtomicUsize::new(0),
             total_bytes_relayed: AtomicU64::new(0),
+            rx_bytes_total: AtomicU64::new(0),
+            tx_bytes_total: AtomicU64::new(0),
             udp_migrations_total: AtomicU64::new(0),
+            draining: AtomicBool::new(false),
+            live_cert_json: RwLock::new(initial_cert_json),
+            started_at: Instant::now(),
             session_shards,
             stream_shards,
+            substream_cancel_shards,
             udp_shards,
             peer_shards,
             ip_auth_shards,
+            jti_shards,
+            meter_shards,
         });
 
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -292,6 +472,61 @@ impl RelayState {
             entry.0 = entry.0.saturating_add(1);
         }
     }
+
+    fn ensure_primary_shutdown_token(&self, primary_sid: &str) {
+        let sidx = hash_shard(primary_sid, SESSION_SHARDS);
+        if let Ok(mut g) = self.substream_cancel_shards[sidx].write() {
+            g.entry(primary_sid.to_owned())
+                .or_insert_with(|| (watch::channel(false).0, now_epoch_ms()));
+        }
+    }
+
+    fn subscribe_substream_shutdown(&self, base_sid: &str) -> Option<watch::Receiver<bool>> {
+        let sidx = hash_shard(base_sid, SESSION_SHARDS);
+        let mut g = self.substream_cancel_shards[sidx].write().ok()?;
+        let (tx, _) = g
+            .entry(base_sid.to_owned())
+            .or_insert_with(|| (watch::channel(false).0, now_epoch_ms()));
+        Some(tx.subscribe())
+    }
+
+    async fn cleanup_primary_session_substreams(&self, primary_sid: &str) {
+        let cancel_sidx = hash_shard(primary_sid, SESSION_SHARDS);
+        let cancel_tx_opt = self.substream_cancel_shards[cancel_sidx]
+            .write()
+            .ok()
+            .and_then(|mut g| g.remove(primary_sid));
+        if let Some((tx, _)) = cancel_tx_opt {
+            let _ = tx.send(true);
+        }
+
+        let mut sub_keys = Vec::with_capacity(34);
+        sub_keys.push(format!("{primary_sid}__media"));
+        sub_keys.push(format!("{primary_sid}__raw"));
+        for idx in 0..16u8 {
+            sub_keys.push(format!("{primary_sid}__media_{idx}"));
+            sub_keys.push(format!("{primary_sid}__raw_{idx}"));
+        }
+
+        for sub_key in &sub_keys {
+            let sidx = hash_shard(sub_key, SESSION_SHARDS);
+            let mut sg = self.session_shards[sidx].lock().await;
+            sg.remove(sub_key);
+        }
+
+        let primary_stream_key = format!("{primary_sid}__stream");
+        {
+            let sidx = hash_shard(&primary_stream_key, SESSION_SHARDS);
+            let mut stg = self.stream_shards[sidx].lock().await;
+            stg.remove(&primary_stream_key);
+        }
+        for sub_key in &sub_keys {
+            let stream_key = format!("{sub_key}__stream");
+            let sidx = hash_shard(&stream_key, SESSION_SHARDS);
+            let mut stg = self.stream_shards[sidx].lock().await;
+            stg.remove(&stream_key);
+        }
+    }
 }
 
 fn spawn_maintenance_sweeper(state: Arc<RelayState>) {
@@ -331,6 +566,32 @@ fn spawn_maintenance_sweeper(state: Arc<RelayState>) {
                     g.retain(|_, (_, ts)| ts.elapsed() < IP_AUTH_FAIL_WINDOW);
                 }
             }
+            for shard in &state.substream_cancel_shards {
+                if let Ok(mut g) = shard.write()
+                    && !g.is_empty()
+                {
+                    g.retain(|_, (tx, created_ms)| {
+                        tx.receiver_count() > 0
+                            || now.saturating_sub(*created_ms) < PENDING_SESSION_TTL_MS
+                    });
+                }
+            }
+            for shard in &state.jti_shards {
+                let mut g = shard.lock().await;
+                if !g.is_empty() {
+                    g.retain(|_, exp_ms| *exp_ms > now);
+                }
+            }
+            for shard in &state.meter_shards {
+                if let Ok(mut g) = shard.write()
+                    && !g.is_empty()
+                {
+                    g.retain(|_, m| {
+                        m.active_pipes.load(Ordering::Relaxed) > 0
+                            || now.saturating_sub(m.started_at_ms) < 180_000
+                    });
+                }
+            }
         }
     });
 }
@@ -366,11 +627,10 @@ pub fn bind_tuned_addr_str_sync(bind_addr: &str) -> std::io::Result<std::net::Tc
     Ok(std_listener)
 }
 
-/// Applies `TCP_NODELAY`, `DSCP AF41`, `8 MiB` socket buffers, and `15s` keepalive on every accepted TCP stream.
+/// Applies `TCP_NODELAY`, `8 MiB` socket buffers, and `15s` keepalive on every accepted TCP stream.
 pub fn tune_accepted_tcp_stream(stream: &mut tokio::net::TcpStream) {
     let _ = stream.set_nodelay(true);
     let sock_ref = socket2::SockRef::from(&*stream);
-    let _ = sock_ref.set_tos_v4(0x88);
     let _ = sock_ref.set_send_buffer_size(SOCKET_BUF_BYTES);
     let _ = sock_ref.set_recv_buffer_size(SOCKET_BUF_BYTES);
     let ka = socket2::TcpKeepalive::new()
@@ -379,7 +639,7 @@ pub fn tune_accepted_tcp_stream(stream: &mut tokio::net::TcpStream) {
     let _ = sock_ref.set_tcp_keepalive(&ka);
 }
 
-/// Binds a companion `16 MiB`-buffered UDP socket on `bind_addr` (`SO_REUSEPORT` + `DSCP AF41`) for `KRP-UDP` datagram forwarding.
+/// Binds a companion `16 MiB`-buffered UDP socket on `bind_addr` for `KRP-UDP` datagram forwarding.
 pub fn bind_tuned_udp_socket(bind_addr: SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
     let domain = if bind_addr.is_ipv6() {
         socket2::Domain::IPV6
@@ -388,11 +648,6 @@ pub fn bind_tuned_udp_socket(bind_addr: SocketAddr) -> std::io::Result<tokio::ne
     };
     let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     let _ = sock.set_reuse_address(true);
-    #[cfg(unix)]
-    let _ = sock.set_reuse_port(true);
-    if !bind_addr.is_ipv6() {
-        let _ = sock.set_tos_v4(0x88);
-    }
     let _ = sock.set_send_buffer_size(16 * 1024 * 1024);
     let _ = sock.set_recv_buffer_size(16 * 1024 * 1024);
     sock.set_nonblocking(true)?;
@@ -529,8 +784,18 @@ pub fn spawn_udp_relay(
         let dst_opt = state.udp_shards[sidx].read().ok().and_then(|guard| {
             let pair = guard.get(&udp_sid)?;
             if dir == 0 && pair.ctrl_addr == Some(src_addr) {
+                if let Some(ref m) = pair.meter
+                    && !m.try_record_relayed_bytes(n as u64, true)
+                {
+                    return None;
+                }
                 pair.host_addr
             } else if dir == 1 && pair.host_addr == Some(src_addr) {
+                if let Some(ref m) = pair.meter
+                    && !m.try_record_relayed_bytes(n as u64, false)
+                {
+                    return None;
+                }
                 pair.ctrl_addr
             } else {
                 None
@@ -538,6 +803,8 @@ pub fn spawn_udp_relay(
         });
         if let Some(dst) = dst_opt {
             state.total_bytes_relayed.fetch_add(n as u64, Ordering::Relaxed);
+            state.rx_bytes_total.fetch_add(n as u64, Ordering::Relaxed);
+            state.tx_bytes_total.fetch_add(n as u64, Ordering::Relaxed);
             let _ = udp.try_send_to(pkt, dst);
         }
     }
@@ -556,8 +823,8 @@ pub fn spawn_udp_relay(
                         continue;
                     };
                     handle_one_datagram(&buf[..n], src_addr, &udp, &state, &mut echo_win, &mut echo_cnt);
-                    // Drain up to 127 additional queued datagrams per readiness wakeup without reactor round-trips
-                    for _ in 0..127 {
+                    // Drain up to 63 additional queued datagrams per readiness wakeup without reactor round-trips
+                    for _ in 0..63 {
                         match udp.try_recv_from(&mut buf) {
                             Ok((nb, next_src)) => {
                                 handle_one_datagram(&buf[..nb], next_src, &udp, &state, &mut echo_win, &mut echo_cnt);
@@ -654,6 +921,589 @@ pub fn detect_primary_local_ip() -> String {
     "127.0.0.1".to_owned()
 }
 
+pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let kh = sha256_bytes(key);
+        k_block[..32].copy_from_slice(&kh);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    hex_encode(&outer.finalize())
+}
+
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let clean = input.trim().trim_end_matches('=').as_bytes();
+    if clean.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
+    let mut chunks = clean.chunks_exact(4);
+    for c in &mut chunks {
+        let a = val(c[0])?;
+        let b = val(c[1])?;
+        let d = val(c[2])?;
+        let e = val(c[3])?;
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (d >> 2));
+        out.push((d << 6) | e);
+    }
+    let rem = chunks.remainder();
+    if rem.len() == 2 {
+        let a = val(rem[0])?;
+        let b = val(rem[1])?;
+        out.push((a << 2) | (b >> 4));
+    } else if rem.len() == 3 {
+        let a = val(rem[0])?;
+        let b = val(rem[1])?;
+        let d = val(rem[2])?;
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (d >> 2));
+    }
+    Some(out)
+}
+
+#[derive(Deserialize)]
+struct ContributedTicketClaims {
+    sid: String,
+    role: String,
+    #[serde(default)]
+    max_kbps: u32,
+    #[serde(default)]
+    max_bytes_grant: u64,
+    exp: u64,
+    #[serde(default)]
+    jti: Option<String>,
+}
+
+pub type VerifiedContributedTicket = (u32, u64, Option<(String, u64)>);
+
+/// Verifies `<payload_b64url>.<hmac_sha256_hex>` session tickets minted by `KuKu Cloud`.
+pub fn verify_contributed_hmac_ticket(
+    token: &str,
+    expected_sid: &str,
+    expected_role: &str,
+    secret: &str,
+    now_ms: u64,
+) -> Result<VerifiedContributedTicket, String> {
+    let clean = token.trim();
+    if clean.is_empty() || clean.len() > 2048 {
+        return Err("missing or oversized relay ticket".into());
+    }
+    let Some((payload_b64, sig_hex)) = clean.split_once('.') else {
+        return Err("malformed relay ticket format".into());
+    };
+    let expected_sig = hmac_sha256_hex(secret.as_bytes(), payload_b64.as_bytes());
+    if !constant_time_eq(
+        sig_hex.to_ascii_lowercase().as_bytes(),
+        expected_sig.as_bytes(),
+    ) {
+        return Err("invalid relay ticket HMAC".into());
+    }
+    let payload_bytes =
+        decode_base64url(payload_b64).ok_or_else(|| "invalid relay ticket base64".to_owned())?;
+    let claims: ContributedTicketClaims = serde_json::from_slice(&payload_bytes)
+        .map_err(|e| format!("invalid relay ticket JSON: {e}"))?;
+    if claims.sid != expected_sid {
+        return Err("relay ticket session mismatch".into());
+    }
+    if claims.role != expected_role {
+        return Err("relay ticket role mismatch".into());
+    }
+    if now_ms >= claims.exp {
+        return Err("relay ticket expired".into());
+    }
+    if claims.exp > now_ms.saturating_add(MAX_TICKET_EXP_HORIZON_MS) {
+        return Err("relay ticket expiration exceeds maximum 10m horizon".into());
+    }
+    Ok((
+        claims.max_kbps,
+        claims.max_bytes_grant,
+        claims.jti.map(|j| (j, claims.exp)),
+    ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JtiConsumeError {
+    ReplayBlocked,
+    CacheSaturated,
+}
+
+impl RelayState {
+    async fn try_consume_jti(
+        &self,
+        jti_key: String,
+        exp_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), JtiConsumeError> {
+        let mut jtis = self.jti_shards[hash_shard(&jti_key, SESSION_SHARDS)]
+            .lock()
+            .await;
+        if jtis.get(&jti_key).is_some_and(|&prev_exp| prev_exp > now_ms) {
+            return Err(JtiConsumeError::ReplayBlocked);
+        }
+        if jtis.len() >= MAX_JTI_PER_SHARD {
+            jtis.retain(|_, &mut stored_exp| stored_exp > now_ms);
+            if jtis.len() >= MAX_JTI_PER_SHARD {
+                return Err(JtiConsumeError::CacheSaturated);
+            }
+        }
+        jtis.insert(jti_key, exp_ms);
+        Ok(())
+    }
+
+    pub fn get_or_create_meter(&self, base_sid: &str, initial_grant: u64) -> Arc<SessionMeterEntry> {
+        let sidx = hash_shard(base_sid, SESSION_SHARDS);
+        if let Ok(rg) = self.meter_shards[sidx].read()
+            && let Some(existing) = rg.get(base_sid)
+        {
+            if initial_grant > 0 {
+                let _ = existing
+                    .granted_limit_bytes
+                    .fetch_max(initial_grant, Ordering::Relaxed);
+            }
+            return Arc::clone(existing);
+        }
+        let entry = Arc::new(SessionMeterEntry::new(base_sid.to_owned(), initial_grant));
+        if let Ok(mut wg) = self.meter_shards[sidx].write() {
+            let e = wg
+                .entry(base_sid.to_owned())
+                .or_insert_with(|| Arc::clone(&entry));
+            if initial_grant > 0 {
+                let _ = e
+                    .granted_limit_bytes
+                    .fetch_max(initial_grant, Ordering::Relaxed);
+            }
+            return Arc::clone(e);
+        }
+        entry
+    }
+}
+
+pub fn validate_enroll_token(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    if clean.len() < MIN_ENROLL_TOKEN_LEN || clean.len() > MAX_ENROLL_TOKEN_LEN {
+        return Err(format!(
+            "enroll_token length must be between {MIN_ENROLL_TOKEN_LEN} and {MAX_ENROLL_TOKEN_LEN} characters"
+        ));
+    }
+    if !clean
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'~'))
+    {
+        return Err(
+            "enroll_token must contain only ASCII URL-safe characters (A-Z, a-z, 0-9, ., _, :, -, ~)"
+                .into(),
+        );
+    }
+    Ok(clean.to_owned())
+}
+
+pub fn validate_cloud_https_or_loopback_url(raw: &str, field_name: &str) -> Result<String, String> {
+    let clean = raw.trim().trim_end_matches('/');
+    if clean.is_empty() {
+        return Err(format!("{field_name} is required"));
+    }
+    let parsed =
+        reqwest::Url::parse(clean).map_err(|e| format!("invalid {field_name} URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("{field_name} must not contain userinfo credentials"));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!(
+            "{field_name} must not contain query parameters or fragments"
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(format!("{field_name} is missing a host"));
+    };
+    match parsed.scheme() {
+        "https" => Ok(clean.to_owned()),
+        "http" => {
+            let host_lc = host.to_ascii_lowercase();
+            if matches!(host_lc.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1") {
+                Ok(clean.to_owned())
+            } else {
+                Err(format!(
+                    "{field_name} must use https:// (plaintext http:// is only permitted for loopback hosts 127.0.0.1, localhost, or [::1])"
+                ))
+            }
+        }
+        other => Err(format!(
+            "unsupported {field_name} scheme '{other}' (expected https://)"
+        )),
+    }
+}
+
+/// Enrolls a fresh community relay node via `POST {cloud_url}/v1/relay/enroll` using a single-use
+/// `EnrollmentToken` from `control-remote.kukuvm.com`. Zero `auto_update` capability is ever enabled.
+pub async fn enroll_contributed_node(
+    cloud_base_url: &str,
+    enroll_token: &str,
+    detected_ip: &str,
+    listen_port: u16,
+) -> Result<ContributedRelayConfig, String> {
+    if cloud_base_url.trim().is_empty() || enroll_token.trim().is_empty() {
+        return Err("cloud_base_url and enroll_token are required".into());
+    }
+    let base = validate_cloud_https_or_loopback_url(cloud_base_url, "cloud_base_url")?;
+    let valid_token = validate_enroll_token(enroll_token)?;
+    let kp = generate_ed25519_keypair();
+    let payload = serde_json::json!({
+        "token": valid_token,
+        "detected_ip": detected_ip.trim(),
+        "listen_port": listen_port,
+        "node_pubkey_hex": kp.public_key_hex,
+        "binary_version": env!("CARGO_PKG_VERSION"),
+    });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+    let resp = client
+        .post(format!("{base}/v1/relay/enroll"))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("enrollment request failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let txt = resp.text().await.unwrap_or_default();
+        return Err(format!("enrollment rejected ({status}): {txt}"));
+    }
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("invalid enrollment JSON: {e}"))?;
+    let cert_json = val
+        .get("cert")
+        .cloned()
+        .ok_or_else(|| "enrollment response missing cert".to_owned())?;
+    let node_id = cert_json
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "enrollment cert missing node_id".to_owned())?
+        .to_owned();
+    let authority_pubkey_hex = val
+        .get("authority_pubkey_hex")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let ticket_secret = val
+        .get("ticket_secret")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "enrollment response missing ticket_secret".to_owned())?
+        .to_owned();
+    let raw_heartbeat_url = val
+        .get("heartbeat_url")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{base}/v1/relay/heartbeat"));
+    let heartbeat_url =
+        validate_cloud_https_or_loopback_url(&raw_heartbeat_url, "heartbeat_url")?;
+    let heartbeat_token = val
+        .get("heartbeat_token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "enrollment response missing heartbeat_token".to_owned())?
+        .to_owned();
+    let max_bandwidth_mbps = val
+        .get("max_bandwidth_mbps")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1_000) as u32;
+    let effective_port = val
+        .get("listen_port")
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(listen_port);
+
+    Ok(ContributedRelayConfig {
+        node_id,
+        authority_pubkey_hex,
+        ticket_secret,
+        cert_json,
+        heartbeat_url,
+        heartbeat_token,
+        listen_port: effective_port,
+        max_bandwidth_mbps,
+    })
+}
+
+pub fn save_contributed_credentials(path: &Path, cfg: &ContributedRelayConfig) -> Result<(), String> {
+    use std::io::Write;
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "invalid credentials file path".to_owned())?;
+    let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("serialize failed: {e}"))?;
+
+    let mut rnd = [0u8; 8];
+    rand::rng().fill_bytes(&mut rnd);
+    let tmp_path = parent.join(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        hex_encode(&rnd)
+    ));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("create temp state file failed: {e}"))?;
+
+    let write_res = (|| -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod temp state file failed: {e}"))?;
+        }
+        file.write_all(json.as_bytes())
+            .map_err(|e| format!("write temp state file failed: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("fsync temp state file failed: {e}"))?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)
+            .map_err(|e| format!("atomic rename state file failed: {e}"))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+pub fn load_contributed_credentials(path: &Path) -> Option<ContributedRelayConfig> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<ContributedRelayConfig>(&raw).ok()
+}
+
+#[derive(Deserialize)]
+struct ContributedSliceAck {
+    #[serde(default)]
+    granted_limit_bytes: u64,
+    #[serde(default)]
+    quota_exhausted: bool,
+}
+
+fn hb_url_to_usage_url(hb_url: &str) -> String {
+    let t = hb_url.trim().trim_end_matches('/');
+    if let Some(prefix) = t.strip_suffix("/v1/relay/heartbeat") {
+        format!("{prefix}/v1/relay/usage-report")
+    } else {
+        format!("{t}/v1/relay/usage-report")
+    }
+}
+
+async fn post_contributed_usage_slice(
+    client: &reqwest::Client,
+    contrib: &ContributedRelayConfig,
+    meter: &Arc<SessionMeterEntry>,
+    session_closed: bool,
+) {
+    let _guard = meter.report_lock.lock().await;
+    let c2h = meter.ctrl_to_host_bytes.load(Ordering::Relaxed);
+    let h2c = meter.host_to_ctrl_bytes.load(Ordering::Relaxed);
+    let total = c2h.saturating_add(h2c);
+    let prev = meter.last_reported_total.load(Ordering::Relaxed);
+    if !session_closed && total <= prev {
+        return;
+    }
+    let seq = meter
+        .slice_seq
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    let body = serde_json::json!({
+        "node_id": contrib.node_id,
+        "session_id": meter.base_sid,
+        "slice_seq": seq,
+        "ctrl_to_host_bytes": c2h,
+        "host_to_ctrl_bytes": h2c,
+        "duration_ms": now_epoch_ms().saturating_sub(meter.started_at_ms),
+        "session_closed": session_closed,
+    });
+    let usage_url = hb_url_to_usage_url(&contrib.heartbeat_url);
+    for attempt in 0u8..2 {
+        if let Ok(resp) = client
+            .post(&usage_url)
+            .bearer_auth(&contrib.heartbeat_token)
+            .json(&body)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                let _ = meter
+                    .last_reported_total
+                    .fetch_max(total, Ordering::Relaxed);
+                if let Ok(ack) = resp.json::<ContributedSliceAck>().await {
+                    if ack.granted_limit_bytes > 0 {
+                        meter
+                            .granted_limit_bytes
+                            .store(ack.granted_limit_bytes, Ordering::Relaxed);
+                    }
+                    meter
+                        .quota_exhausted
+                        .store(ack.quota_exhausted, Ordering::Relaxed);
+                }
+                break;
+            }
+            if resp.status().is_client_error() {
+                break;
+            }
+        }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ContributedHeartbeatAck {
+    #[serde(default)]
+    draining: Option<bool>,
+    #[serde(default)]
+    cert: Option<serde_json::Value>,
+}
+
+fn apply_contributed_heartbeat_ack(state: &RelayState, ack: ContributedHeartbeatAck) {
+    if let Some(draining) = ack.draining {
+        state.draining.store(draining, Ordering::Relaxed);
+    }
+    if let Some(cert) = ack.cert.filter(|v| v.is_object())
+        && let Ok(mut wg) = state.live_cert_json.write()
+    {
+        *wg = cert;
+    }
+}
+
+/// Spawns 5s telemetry heartbeat (`auto_update` strictly absent/disabled) + 15s slice usage
+/// reporting workers when running in Community Contributed Mode.
+pub fn spawn_contributed_cloud_workers(state: Arc<RelayState>, listen_port: u16) {
+    let Some(contrib) = state.config.contributed.clone() else {
+        return;
+    };
+    let hb_state = Arc::clone(&state);
+    let hb_cfg = contrib.clone();
+    tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(4))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let mut prev_rx = hb_state.rx_bytes_total.load(Ordering::Relaxed);
+        let mut prev_tx = hb_state.tx_bytes_total.load(Ordering::Relaxed);
+        let mut prev_tick = Instant::now();
+        let mut iv = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            iv.tick().await;
+            let dt = prev_tick.elapsed().as_secs_f64().max(0.5);
+            prev_tick = Instant::now();
+            let cur_rx = hb_state.rx_bytes_total.load(Ordering::Relaxed);
+            let cur_tx = hb_state.tx_bytes_total.load(Ordering::Relaxed);
+            let rx_kbps = (((cur_rx.saturating_sub(prev_rx) as f64) * 8.0) / (dt * 1000.0)).round() as u64;
+            let tx_kbps = (((cur_tx.saturating_sub(prev_tx) as f64) * 8.0) / (dt * 1000.0)).round() as u64;
+            prev_rx = cur_rx;
+            prev_tx = cur_tx;
+            let max_bw_kbps = (hb_cfg.max_bandwidth_mbps as u64) * 1000;
+            let overloaded = max_bw_kbps > 0 && tx_kbps.max(rx_kbps) * 100 >= max_bw_kbps * 85;
+            let body = serde_json::json!({
+                "node_id": hb_cfg.node_id,
+                "active_sessions": hb_state.active_sessions.load(Ordering::Relaxed),
+                "rx_kbps": rx_kbps,
+                "tx_kbps": tx_kbps,
+                "peak_tx_kbps": tx_kbps,
+                "total_bytes_relayed": hb_state.total_bytes_relayed.load(Ordering::Relaxed),
+                "cpu_pct": 0.0,
+                "mem_pct": 0.0,
+                "uptime_secs": hb_state.started_at.elapsed().as_secs(),
+                "overloaded": overloaded,
+                "binary_version": env!("CARGO_PKG_VERSION"),
+                "protocol_version": PROTOCOL_VERSION,
+                "listen_port": listen_port,
+                "arch": std::env::consts::ARCH,
+                "socket_buf_mb": 8,
+                "udp_relay_enabled": true,
+                "max_parallel_lanes": 8,
+                "active_heartbeat_url": hb_cfg.heartbeat_url,
+                "last_update_status": "disabled_contributed_oss",
+            });
+            // Parse only `draining` and `cert`; any `update_manifest` field is strictly ignored.
+            if let Ok(resp) = client
+                .post(&hb_cfg.heartbeat_url)
+                .bearer_auth(&hb_cfg.heartbeat_token)
+                .json(&body)
+                .send()
+                .await
+                && resp.status().is_success()
+                && let Ok(ack) = resp.json::<ContributedHeartbeatAck>().await
+            {
+                apply_contributed_heartbeat_ack(&hb_state, ack);
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(4))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let mut iv = tokio::time::interval(Duration::from_secs(15));
+        iv.tick().await;
+        loop {
+            iv.tick().await;
+            let mut active_meters: Vec<Arc<SessionMeterEntry>> = Vec::new();
+            for shard in &state.meter_shards {
+                if let Ok(rg) = shard.read() {
+                    for m in rg.values() {
+                        if m.total_bytes() > m.last_reported_total.load(Ordering::Relaxed) {
+                            active_meters.push(Arc::clone(m));
+                        }
+                    }
+                }
+            }
+            for meter in active_meters {
+                post_contributed_usage_slice(&client, &contrib, &meter, false).await;
+            }
+        }
+    });
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -682,6 +1532,7 @@ pub fn build_router(state: Arc<RelayState>) -> Router {
     Router::new()
         .route("/healthz", get(api_healthz))
         .route("/v1/healthz", get(api_healthz))
+        .route("/v1/node/cert", get(api_node_cert))
         .route("/v1/relay/capabilities", get(api_capabilities))
         .route("/v1/diag/ping", get(api_diag_ping))
         .route("/v1/rendezvous/whoami", get(api_whoami))
@@ -700,6 +1551,22 @@ struct TokenQuery {
     token: String,
 }
 
+fn extract_request_token<'a>(headers: &'a HeaderMap, query_token: &'a str) -> &'a str {
+    if !query_token.trim().is_empty() {
+        query_token.trim()
+    } else if let Some(auth) = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+    {
+        auth.trim()
+    } else if let Some(k) = headers.get("x-kuku-relay-key").and_then(|v| v.to_str().ok()) {
+        k.trim()
+    } else {
+        ""
+    }
+}
+
 async fn verify_access_key_guarded(
     state: &RelayState,
     headers: &HeaderMap,
@@ -716,19 +1583,34 @@ async fn verify_access_key_guarded(
         );
     }
 
-    let provided = if !query_token.trim().is_empty() {
-        query_token.trim()
-    } else if let Some(auth) = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
-    {
-        auth.trim()
-    } else if let Some(k) = headers.get("x-kuku-relay-key").and_then(|v| v.to_str().ok()) {
-        k.trim()
-    } else {
-        ""
-    };
+    let provided = extract_request_token(headers, query_token);
+
+    if let Some(ref contrib) = state.config.contributed {
+        // In Contributed Mode, `/whoami` requires any valid non-expired ticket HMAC signed by `ticket_secret`
+        let now = now_epoch_ms();
+        let ok = if let Some((payload_b64, sig_hex)) = provided.split_once('.') {
+            let expected_sig = hmac_sha256_hex(contrib.ticket_secret.as_bytes(), payload_b64.as_bytes());
+            constant_time_eq(sig_hex.to_ascii_lowercase().as_bytes(), expected_sig.as_bytes())
+                && decode_base64url(payload_b64)
+                    .and_then(|b| serde_json::from_slice::<ContributedTicketClaims>(&b).ok())
+                    .is_some_and(|c| {
+                        now < c.exp && c.exp <= now.saturating_add(MAX_TICKET_EXP_HORIZON_MS)
+                    })
+        } else {
+            false
+        };
+        if !ok {
+            state.record_ip_auth_failure(peer_ip).await;
+            return Some(
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "error": "valid relay session ticket required" })),
+                )
+                    .into_response(),
+            );
+        }
+        return None;
+    }
 
     if !state.verify_key_constant_time(provided) {
         state.record_ip_auth_failure(peer_ip).await;
@@ -741,6 +1623,86 @@ async fn verify_access_key_guarded(
         );
     }
     None
+}
+
+async fn verify_diag_speedtest_guarded(
+    state: &RelayState,
+    headers: &HeaderMap,
+    query_token: &str,
+    peer_ip: &str,
+) -> Option<Response> {
+    if state.config.contributed.is_none() {
+        return verify_access_key_guarded(state, headers, query_token, peer_ip).await;
+    }
+    if state.is_ip_rate_limited(peer_ip).await {
+        return Some(
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({ "error": "too many failed key attempts; temporarily rate limited" })),
+            )
+                .into_response(),
+        );
+    }
+    if state.draining.load(Ordering::Relaxed) {
+        return Some(
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": "relay node is draining" })),
+            )
+                .into_response(),
+        );
+    }
+    let contrib = state.config.contributed.as_ref()?;
+    let provided = extract_request_token(headers, query_token);
+    let now = now_epoch_ms();
+    match verify_contributed_hmac_ticket(provided, "__diag__", "diag", &contrib.ticket_secret, now)
+    {
+        Ok((_kbps, _grant_bytes, jti_opt)) => {
+            let Some((jti, exp)) = jti_opt.filter(|(j, _)| !j.trim().is_empty()) else {
+                state.record_ip_auth_failure(peer_ip).await;
+                return Some(
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({ "error": "diagnostic ticket missing jti" })),
+                    )
+                        .into_response(),
+                );
+            };
+            match state
+                .try_consume_jti(format!("diag:{jti}"), exp, now)
+                .await
+            {
+                Ok(()) => None,
+                Err(JtiConsumeError::ReplayBlocked) => {
+                    state.record_ip_auth_failure(peer_ip).await;
+                    Some(
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(serde_json::json!({ "error": "diagnostic ticket already consumed (replay blocked)" })),
+                        )
+                            .into_response(),
+                    )
+                }
+                Err(JtiConsumeError::CacheSaturated) => Some(
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({ "error": "relay anti-replay cache saturated" })),
+                    )
+                        .into_response(),
+                ),
+            }
+        }
+        Err(reason) => {
+            state.record_ip_auth_failure(peer_ip).await;
+            Some(
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "error": reason })),
+                )
+                    .into_response(),
+            )
+        }
+    }
 }
 
 fn is_local_or_private_proxy(addr: SocketAddr) -> bool {
@@ -783,11 +1745,26 @@ fn capabilities_json() -> serde_json::Value {
 }
 
 async fn api_healthz(State(state): State<Arc<RelayState>>) -> Response {
+    let draining = state.draining.load(Ordering::Relaxed);
+    let mode = if state.config.contributed.is_some() {
+        "community_contributed"
+    } else {
+        "self_hosted"
+    };
+    let node_id = state
+        .config
+        .contributed
+        .as_ref()
+        .map(|c| c.node_id.as_str());
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({
-            "ok": true,
+            "ok": !draining,
             "runtime": "kuku-relay",
+            "mode": mode,
+            "node_id": node_id,
+            "draining": draining,
+            "auto_update_enabled": false,
             "version": env!("CARGO_PKG_VERSION"),
             "protocol_version": PROTOCOL_VERSION,
             "auth_required": true,
@@ -801,6 +1778,29 @@ async fn api_healthz(State(state): State<Arc<RelayState>>) -> Response {
         })),
     )
         .into_response()
+}
+
+async fn api_node_cert(State(state): State<Arc<RelayState>>) -> Response {
+    if let Some(ref contrib) = state.config.contributed {
+        let cert = state
+            .live_cert_json
+            .read()
+            .ok()
+            .map(|g| g.clone())
+            .filter(|v| !v.is_null())
+            .unwrap_or_else(|| contrib.cert_json.clone());
+        (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(cert),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "self-hosted relay has no cloud node certificate" })),
+        )
+            .into_response()
+    }
 }
 
 async fn api_capabilities() -> Response {
@@ -854,10 +1854,15 @@ async fn api_diag_speedtest_down(
         &headers,
         connect.map(|Extension(ConnectInfo(a))| a),
     );
-    if let Some(resp) = verify_access_key_guarded(&state, &headers, &q.token, &observed_ip).await {
+    if let Some(resp) = verify_diag_speedtest_guarded(&state, &headers, &q.token, &observed_ip).await {
         return resp;
     }
-    let total = q.bytes.clamp(64 * 1024, DIAG_MAX_BYTES);
+    let max_cap = if state.config.contributed.is_some() {
+        CONTRIB_DIAG_MAX_BYTES
+    } else {
+        DIAG_MAX_BYTES
+    };
+    let total = q.bytes.clamp(64 * 1024, max_cap);
     let blk = bytes::Bytes::from(vec![0x5Au8; 64 * 1024]);
     let stream = futures_util::stream::unfold(total, move |rem| {
         let b = blk.clone();
@@ -891,15 +1896,21 @@ async fn api_diag_speedtest_up(
         &headers,
         connect.map(|Extension(ConnectInfo(a))| a),
     );
-    if let Some(resp) = verify_access_key_guarded(&state, &headers, &q.token, &observed_ip).await {
+    if let Some(resp) = verify_diag_speedtest_guarded(&state, &headers, &q.token, &observed_ip).await {
         return resp;
     }
+    let max_cap = if state.config.contributed.is_some() {
+        CONTRIB_DIAG_MAX_BYTES
+    } else {
+        DIAG_MAX_BYTES
+    };
     let started = Instant::now();
     let mut s = req.into_body().into_data_stream();
     let mut received: usize = 0;
     while let Some(Ok(chunk)) = s.next().await {
-        received = received.saturating_add(chunk.len());
-        if received > DIAG_MAX_BYTES {
+        let remaining = max_cap.saturating_sub(received);
+        received = received.saturating_add(chunk.len().min(remaining));
+        if received >= max_cap {
             break;
         }
     }
@@ -952,6 +1963,13 @@ async fn api_announce(
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<PeerAnnounceRequest>,
 ) -> Response {
+    if state.config.contributed.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "self-hosted peer directory is disabled in contributed pool mode" })),
+        )
+            .into_response();
+    }
     let (observed_ip, _) = extract_peer_ip(
         state.trust_proxy,
         &headers,
@@ -1040,6 +2058,13 @@ async fn api_peers(
     Query(q): Query<TokenQuery>,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
+    if state.config.contributed.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "self-hosted peer directory is disabled in contributed pool mode" })),
+        )
+            .into_response();
+    }
     let (observed_ip, _) = extract_peer_ip(
         state.trust_proxy,
         &headers,
@@ -1103,10 +2128,75 @@ async fn ws_relay_upgrade(
         &headers,
         connect.map(|Extension(ConnectInfo(a))| a),
     );
-    if let Some(resp) = verify_access_key_guarded(&state, &headers, &q.token, &observed_ip).await {
-        return resp;
+    if state.is_ip_rate_limited(&observed_ip).await {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "too many failed key attempts; temporarily rate limited" })),
+        )
+            .into_response();
     }
-    let is_substream = is_substream_session_id(clean_sid);
+    let (base_sid, substream_tag) = split_substream_sid(clean_sid);
+    let is_substream = substream_tag.is_some();
+
+    let (verified_tok, max_bytes_grant) = if let Some(ref contrib) = state.config.contributed {
+        if state.draining.load(Ordering::Relaxed) && !is_substream {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": "relay node is draining" })),
+            )
+                .into_response();
+        }
+        let now = now_epoch_ms();
+        match verify_contributed_hmac_ticket(
+            &q.token,
+            base_sid,
+            role,
+            &contrib.ticket_secret,
+            now,
+        ) {
+            Ok((_kbps, grant_bytes, jti_opt)) => {
+                if let Some((jti, exp)) = jti_opt {
+                    let jti_key = match substream_tag {
+                        Some(tag) => format!("{tag}:{jti}"),
+                        None => jti,
+                    };
+                    match state.try_consume_jti(jti_key, exp, now).await {
+                        Ok(()) => {}
+                        Err(JtiConsumeError::ReplayBlocked) => {
+                            state.record_ip_auth_failure(&observed_ip).await;
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(serde_json::json!({ "error": "relay ticket already consumed (replay blocked)" })),
+                            )
+                                .into_response();
+                        }
+                        Err(JtiConsumeError::CacheSaturated) => {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(serde_json::json!({ "error": "relay anti-replay cache saturated" })),
+                            )
+                                .into_response();
+                        }
+                    }
+                }
+                (q.token.trim().to_owned(), grant_bytes)
+            }
+            Err(reason) => {
+                state.record_ip_auth_failure(&observed_ip).await;
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "error": reason })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        if let Some(resp) = verify_access_key_guarded(&state, &headers, &q.token, &observed_ip).await {
+            return resp;
+        }
+        (state.expected_key.clone(), 0)
+    };
+
     if !is_substream
         && state.max_sessions > 0
         && state.active_sessions.load(Ordering::Relaxed) >= state.max_sessions
@@ -1126,7 +2216,16 @@ async fn ws_relay_upgrade(
         .max_write_buffer_size(8 * 1024 * 1024)
         .max_frame_size(8 * 1024 * 1024)
         .max_message_size(16 * 1024 * 1024)
-        .on_upgrade(move |socket| handle_relay_pair(socket, state, sid_owned, role_owned));
+        .on_upgrade(move |socket| {
+            handle_relay_pair(
+                socket,
+                state,
+                sid_owned,
+                role_owned,
+                verified_tok,
+                max_bytes_grant,
+            )
+        });
     if let Ok(hv) = HeaderValue::from_str(&caps_str) {
         resp.headers_mut().insert("x-kuku-relay-caps", hv);
     }
@@ -1154,8 +2253,66 @@ async fn http_stream_tunnel(
         &headers,
         connect.map(|Extension(ConnectInfo(a))| a),
     );
-    if let Some(resp) = verify_access_key_guarded(&state, &headers, &q.token, &observed_ip).await {
-        return resp;
+    if state.is_ip_rate_limited(&observed_ip).await {
+        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    }
+    let (base_sid, substream_tag) = split_substream_sid(clean_sid);
+    if state.config.contributed.is_some()
+        && state.draining.load(Ordering::Relaxed)
+        && substream_tag.is_none()
+    {
+        return (StatusCode::SERVICE_UNAVAILABLE, "relay node is draining").into_response();
+    }
+    let max_bytes_grant = if let Some(ref contrib) = state.config.contributed {
+        let now = now_epoch_ms();
+        match verify_contributed_hmac_ticket(
+            &q.token,
+            base_sid,
+            role,
+            &contrib.ticket_secret,
+            now,
+        ) {
+            Ok((_kbps, grant_bytes, jti_opt)) => {
+                if let Some((jti, exp)) = jti_opt {
+                    let jti_key = format!("stream:{}:{jti}", substream_tag.unwrap_or("main"));
+                    match state.try_consume_jti(jti_key, exp, now).await {
+                        Ok(()) => {}
+                        Err(JtiConsumeError::ReplayBlocked) => {
+                            state.record_ip_auth_failure(&observed_ip).await;
+                            return (StatusCode::UNAUTHORIZED, "relay ticket replay blocked")
+                                .into_response();
+                        }
+                        Err(JtiConsumeError::CacheSaturated) => {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "relay anti-replay cache saturated",
+                            )
+                                .into_response();
+                        }
+                    }
+                }
+                grant_bytes
+            }
+            Err(reason) => {
+                state.record_ip_auth_failure(&observed_ip).await;
+                return (StatusCode::UNAUTHORIZED, reason).into_response();
+            }
+        }
+    } else {
+        if let Some(resp) = verify_access_key_guarded(&state, &headers, &q.token, &observed_ip).await {
+            return resp;
+        }
+        0
+    };
+    if substream_tag.is_none()
+        && state.max_sessions > 0
+        && state.active_sessions.load(Ordering::Relaxed) >= state.max_sessions
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "max_sessions ceiling reached",
+        )
+            .into_response();
     }
     let pipe_key = format!("{clean_sid}__stream");
     let sidx = hash_shard(&pipe_key, SESSION_SHARDS);
@@ -1196,16 +2353,45 @@ async fn http_stream_tunnel(
         }
         (peer_in_tx, my_rx)
     };
+    let mut cancel_rx_opt = state.subscribe_substream_shutdown(base_sid);
+    let stream_meter = state
+        .config
+        .contributed
+        .as_ref()
+        .map(|_| state.get_or_create_meter(base_sid, max_bytes_grant));
+    let is_ctrl_sender = role == "controller";
     let st_in = Arc::clone(&state);
     let mut in_stream = req.into_body().into_data_stream();
     tokio::spawn(async move {
-        while let Some(Ok(chunk)) = in_stream.next().await {
+        let _pipe_guard = stream_meter.as_ref().map(|m| {
+            m.active_pipes.fetch_add(1, Ordering::Relaxed);
+            MeterPipeGuard(Arc::clone(m))
+        });
+        loop {
+            let chunk_opt = if let Some(ref mut cancel_rx) = cancel_rx_opt {
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => None,
+                    next = in_stream.next() => next,
+                }
+            } else {
+                in_stream.next().await
+            };
+            let Some(Ok(chunk)) = chunk_opt else {
+                break;
+            };
             if chunk.is_empty() {
                 continue;
             }
-            st_in
-                .total_bytes_relayed
-                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            let n = chunk.len() as u64;
+            if let Some(ref mt) = stream_meter
+                && !mt.try_record_relayed_bytes(n, is_ctrl_sender)
+            {
+                break;
+            }
+            st_in.total_bytes_relayed.fetch_add(n, Ordering::Relaxed);
+            st_in.rx_bytes_total.fetch_add(n, Ordering::Relaxed);
+            st_in.tx_bytes_total.fetch_add(n, Ordering::Relaxed);
             if tx_to_peer.send(chunk).await.is_err() {
                 break;
             }
@@ -1229,22 +2415,24 @@ async fn handle_relay_pair(
     state: Arc<RelayState>,
     session_id: String,
     role: String,
+    peer_token: String,
+    max_bytes_grant: u64,
 ) {
     let sidx = hash_shard(&session_id, SESSION_SHARDS);
     let peer_opt = {
         let mut guard = state.session_shards[sidx].lock().await;
         let now = now_epoch_ms();
         if role == "controller" {
-            let mut sock_opt = Some(socket);
+            let mut sock_opt = Some((socket, peer_token, max_bytes_grant));
             if let Some(queue) = guard.get_mut(&session_id) {
                 while queue.front().is_some_and(|e| e.host_slot.is_some()) {
                     let Some(mut entry) = queue.pop_front() else {
                         break;
                     };
-                    if let Some(host_tx) = entry.host_slot.take()
-                        && let Some(sock) = sock_opt.take()
+                    if let Some((host_tx, _htok, _hgrant)) = entry.host_slot.take()
+                        && let Some(ctrl_bundle) = sock_opt.take()
                     {
-                        match host_tx.send(sock) {
+                        match host_tx.send(ctrl_bundle) {
                             Ok(()) => break,
                             Err(returned) => {
                                 sock_opt = Some(returned);
@@ -1256,12 +2444,12 @@ async fn handle_relay_pair(
                     guard.remove(&session_id);
                 }
             }
-            if let Some(sock) = sock_opt {
+            if let Some(ctrl_bundle) = sock_opt {
                 let q = guard.entry(session_id.clone()).or_default();
                 if q.len() < 32 {
                     q.push_back(PendingSession {
                         host_slot: None,
-                        controller_ws: Some(sock),
+                        controller_ws: Some(ctrl_bundle),
                         created_at_ms: now,
                     });
                 }
@@ -1282,8 +2470,14 @@ async fn handle_relay_pair(
                     guard.remove(&session_id);
                 }
             }
-            if let Some(ctrl_ws) = popped_ctrl {
-                Some((socket, ctrl_ws))
+            if let Some((ctrl_ws, ctrl_tok, ctrl_grant)) = popped_ctrl {
+                Some((
+                    socket,
+                    ctrl_ws,
+                    peer_token,
+                    ctrl_tok,
+                    max_bytes_grant.max(ctrl_grant),
+                ))
             } else {
                 let (tx, rx) = oneshot::channel();
                 let q = guard.entry(session_id.clone()).or_default();
@@ -1291,19 +2485,25 @@ async fn handle_relay_pair(
                     return;
                 }
                 q.push_back(PendingSession {
-                    host_slot: Some(tx),
+                    host_slot: Some((tx, peer_token.clone(), max_bytes_grant)),
                     controller_ws: None,
                     created_at_ms: now,
                 });
                 drop(guard);
                 let res = match tokio::time::timeout(Duration::from_secs(90), rx).await {
-                    Ok(Ok(ctrl_ws)) => Some((socket, ctrl_ws)),
+                    Ok(Ok((ctrl_ws, ctrl_tok, ctrl_grant))) => Some((
+                        socket,
+                        ctrl_ws,
+                        peer_token,
+                        ctrl_tok,
+                        max_bytes_grant.max(ctrl_grant),
+                    )),
                     _ => None,
                 };
                 if res.is_none() {
                     let mut g = state.session_shards[sidx].lock().await;
                     if let Some(q) = g.get_mut(&session_id) {
-                        q.retain(|s| s.host_slot.as_ref().is_some_and(|tx| !tx.is_closed()));
+                        q.retain(|s| s.host_slot.as_ref().is_some_and(|(tx, _, _)| !tx.is_closed()));
                         if q.is_empty() {
                             g.remove(&session_id);
                         }
@@ -1314,11 +2514,20 @@ async fn handle_relay_pair(
         }
     };
 
-    let Some((host_ws, ctrl_ws)) = peer_opt else {
+    let Some((host_ws, ctrl_ws, host_tok, ctrl_tok, grant_bytes)) = peer_opt else {
         return;
     };
 
-    bridge_two_ws(host_ws, ctrl_ws, state, &session_id).await;
+    bridge_two_ws(
+        host_ws,
+        ctrl_ws,
+        state,
+        &session_id,
+        &host_tok,
+        &ctrl_tok,
+        grant_bytes,
+    )
+    .await;
 }
 
 struct ActiveSessionGuard<'a>(&'a AtomicUsize);
@@ -1328,20 +2537,44 @@ impl Drop for ActiveSessionGuard<'_> {
     }
 }
 
+struct MeterPipeGuard(Arc<SessionMeterEntry>);
+impl Drop for MeterPipeGuard {
+    fn drop(&mut self) {
+        self.0.active_pipes.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[inline]
-fn map_zero_copy_msg(m: Message, state: &RelayState) -> ControlFlow<(), Option<Message>> {
+fn map_zero_copy_msg(
+    m: Message,
+    state: &RelayState,
+    meter: Option<&SessionMeterEntry>,
+    is_ctrl_to_host: bool,
+) -> ControlFlow<bool, Option<Message>> {
     match m {
-        Message::Close(_) => ControlFlow::Break(()),
+        Message::Close(_) => ControlFlow::Break(false),
         Message::Binary(b) => {
-            state
-                .total_bytes_relayed
-                .fetch_add(b.len() as u64, Ordering::Relaxed);
+            let n = b.len() as u64;
+            if let Some(mt) = meter
+                && !mt.try_record_relayed_bytes(n, is_ctrl_to_host)
+            {
+                return ControlFlow::Break(true);
+            }
+            state.total_bytes_relayed.fetch_add(n, Ordering::Relaxed);
+            state.rx_bytes_total.fetch_add(n, Ordering::Relaxed);
+            state.tx_bytes_total.fetch_add(n, Ordering::Relaxed);
             ControlFlow::Continue(Some(Message::Binary(b)))
         }
         Message::Text(t) => {
-            state
-                .total_bytes_relayed
-                .fetch_add(t.len() as u64, Ordering::Relaxed);
+            let n = t.len() as u64;
+            if let Some(mt) = meter
+                && !mt.try_record_relayed_bytes(n, is_ctrl_to_host)
+            {
+                return ControlFlow::Break(true);
+            }
+            state.total_bytes_relayed.fetch_add(n, Ordering::Relaxed);
+            state.rx_bytes_total.fetch_add(n, Ordering::Relaxed);
+            state.tx_bytes_total.fetch_add(n, Ordering::Relaxed);
             ControlFlow::Continue(Some(Message::Text(t)))
         }
         Message::Ping(_) | Message::Pong(_) => ControlFlow::Continue(None),
@@ -1352,6 +2585,8 @@ async fn pump_one_way(
     mut rx: SplitStream<WebSocket>,
     mut tx: SplitSink<WebSocket, Message>,
     state: Arc<RelayState>,
+    meter: Option<Arc<SessionMeterEntry>>,
+    is_ctrl_to_host: bool,
 ) {
     let mut ping_iv = tokio::time::interval(Duration::from_secs(25));
     ping_iv.tick().await;
@@ -1362,11 +2597,15 @@ async fn pump_one_way(
             biased;
             msg = rx.next() => {
                 let Some(Ok(first)) = msg else { break; };
-                match map_zero_copy_msg(first, &state) {
-                    ControlFlow::Break(()) => {
+                match map_zero_copy_msg(first, &state, meter.as_deref(), is_ctrl_to_host) {
+                    ControlFlow::Break(quota_cutoff) => {
+                        let cf = quota_cutoff.then(|| axum::extract::ws::CloseFrame {
+                            code: 4402,
+                            reason: "relay_points_exhausted".into(),
+                        });
                         let _ = tokio::time::timeout(
                             Duration::from_secs(2),
-                            tx.send(Message::Close(None)),
+                            tx.send(Message::Close(cf)),
                         ).await;
                         break;
                     }
@@ -1374,7 +2613,7 @@ async fn pump_one_way(
                     ControlFlow::Continue(Some(first_out)) => {
                         write_timer.as_mut().reset(tokio::time::Instant::now() + WRITE_TIMEOUT);
                         let mut should_exit = false;
-                        let mut send_close = false;
+                        let mut send_close: Option<Option<axum::extract::ws::CloseFrame>> = None;
                         let batch_ok = {
                             let batch_fut = async {
                                 tx.feed(first_out).await.map_err(|_| ())?;
@@ -1386,9 +2625,12 @@ async fn pump_one_way(
                                         should_exit = true;
                                         break;
                                     };
-                                    match map_zero_copy_msg(next_m, &state) {
-                                        ControlFlow::Break(()) => {
-                                            send_close = true;
+                                    match map_zero_copy_msg(next_m, &state, meter.as_deref(), is_ctrl_to_host) {
+                                        ControlFlow::Break(quota_cutoff) => {
+                                            send_close = Some(quota_cutoff.then(|| axum::extract::ws::CloseFrame {
+                                                code: 4402,
+                                                reason: "relay_points_exhausted".into(),
+                                            }));
                                             should_exit = true;
                                             break;
                                         }
@@ -1409,10 +2651,10 @@ async fn pump_one_way(
                         if !batch_ok {
                             break;
                         }
-                        if send_close {
+                        if let Some(cf) = send_close {
                             let _ = tokio::time::timeout(
                                 Duration::from_secs(2),
-                                tx.send(Message::Close(None)),
+                                tx.send(Message::Close(cf)),
                             ).await;
                         }
                         if should_exit {
@@ -1443,8 +2685,28 @@ async fn bridge_two_ws(
     ctrl_ws: WebSocket,
     state: Arc<RelayState>,
     session_id: &str,
+    host_tok: &str,
+    ctrl_tok: &str,
+    grant_bytes: u64,
 ) {
-    let is_media_lane = is_substream_session_id(session_id);
+    let (base_sid, sub_tag) = split_substream_sid(session_id);
+    let is_media_lane = sub_tag.is_some();
+    let meter_opt = state
+        .config
+        .contributed
+        .as_ref()
+        .map(|_| state.get_or_create_meter(base_sid, grant_bytes));
+    let _pipe_guard = meter_opt.as_ref().map(|m| {
+        m.active_pipes.fetch_add(1, Ordering::Relaxed);
+        MeterPipeGuard(Arc::clone(m))
+    });
+
+    let mut substream_cancel_rx = if is_media_lane {
+        state.subscribe_substream_shutdown(base_sid)
+    } else {
+        state.ensure_primary_shutdown_token(session_id);
+        None
+    };
     let _active_guard = if !is_media_lane {
         state.active_sessions.fetch_add(1, Ordering::Relaxed);
         Some(ActiveSessionGuard(&state.active_sessions))
@@ -1460,10 +2722,11 @@ async fn bridge_two_ws(
         ug.insert(
             udp_sid,
             UdpSessionPair {
-                host_bind_mac: derive_udp_bind_mac(true, session_id, &state.expected_key),
-                ctrl_bind_mac: derive_udp_bind_mac(false, session_id, &state.expected_key),
+                host_bind_mac: derive_udp_bind_mac(true, session_id, host_tok),
+                ctrl_bind_mac: derive_udp_bind_mac(false, session_id, ctrl_tok),
                 host_addr: None,
                 ctrl_addr: None,
+                meter: meter_opt.clone(),
             },
         );
     }
@@ -1471,22 +2734,69 @@ async fn bridge_two_ws(
     let (host_tx, host_rx) = host_ws.split();
     let (ctrl_tx, ctrl_rx) = ctrl_ws.split();
 
-    let mut h2c = tokio::spawn(pump_one_way(host_rx, ctrl_tx, Arc::clone(&state)));
-    let mut c2h = tokio::spawn(pump_one_way(ctrl_rx, host_tx, Arc::clone(&state)));
+    let mut h2c = tokio::spawn(pump_one_way(
+        host_rx,
+        ctrl_tx,
+        Arc::clone(&state),
+        meter_opt.clone(),
+        false,
+    ));
+    let mut c2h = tokio::spawn(pump_one_way(
+        ctrl_rx,
+        host_tx,
+        Arc::clone(&state),
+        meter_opt.clone(),
+        true,
+    ));
 
-    tokio::select! {
-        _ = &mut h2c => {
-            c2h.abort();
-        }
-        _ = &mut c2h => {
+    if let Some(ref mut cancel_rx) = substream_cancel_rx {
+        if *cancel_rx.borrow() {
             h2c.abort();
+            c2h.abort();
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    h2c.abort();
+                    c2h.abort();
+                }
+                _ = &mut h2c => {
+                    c2h.abort();
+                }
+                _ = &mut c2h => {
+                    h2c.abort();
+                }
+            }
+        }
+    } else {
+        tokio::select! {
+            _ = &mut h2c => {
+                c2h.abort();
+            }
+            _ = &mut c2h => {
+                h2c.abort();
+            }
         }
     }
 
-    if !is_media_lane
-        && let Ok(mut ug) = state.udp_shards[udp_sidx].write()
-    {
-        ug.remove(&udp_sid);
+    if !is_media_lane {
+        if let Ok(mut ug) = state.udp_shards[udp_sidx].write() {
+            ug.remove(&udp_sid);
+        }
+        state.cleanup_primary_session_substreams(session_id).await;
+        if let (Some(contrib), Some(meter)) = (state.config.contributed.clone(), meter_opt) {
+            let sidx = hash_shard(base_sid, SESSION_SHARDS);
+            if let Ok(mut wg) = state.meter_shards[sidx].write() {
+                wg.remove(base_sid);
+            }
+            tokio::spawn(async move {
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(4))
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new());
+                post_contributed_usage_slice(&client, &contrib, &meter, true).await;
+            });
+        }
     }
 }
 
@@ -1617,6 +2927,7 @@ mod tests {
             server_pubkey_hex: Some("bb".repeat(32)),
             max_sessions: 0,
             trust_proxy: false,
+            contributed: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1764,6 +3075,759 @@ mod tests {
 
         let _ = udp_stop_tx.send(true);
         udp_task.abort();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn primary_session_disconnect_immediately_cleans_up_media_and_raw_subchannels() {
+        let secret = "kuku-substream-cleanup-key";
+        let state = RelayState::new(RelayConfig {
+            access_key: Some(secret.into()),
+            ..RelayConfig::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = build_router(Arc::clone(&state));
+        let srv = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        // 1. Pair primary session `sess-clean-1`
+        let (prim_host, _) = ws_connect(
+            port,
+            &format!("/v1/relay/sess-clean-1?role=host&token={secret}"),
+        )
+        .await
+        .unwrap();
+        let (mut prim_ctrl, _) = ws_connect(
+            port,
+            &format!("/v1/relay/sess-clean-1?role=controller&token={secret}"),
+        )
+        .await
+        .unwrap();
+
+        // 2. Pair active `__media_0` and `__raw_2` sub-channels
+        let (mut media_host, _) = ws_connect(
+            port,
+            &format!("/v1/relay/sess-clean-1__media_0?role=host&token={secret}"),
+        )
+        .await
+        .unwrap();
+        let (_media_ctrl, _) = ws_connect(
+            port,
+            &format!("/v1/relay/sess-clean-1__media_0?role=controller&token={secret}"),
+        )
+        .await
+        .unwrap();
+        let (mut raw_host, _) = ws_connect(
+            port,
+            &format!("/v1/relay/sess-clean-1__raw_2?role=host&token={secret}"),
+        )
+        .await
+        .unwrap();
+        let (_raw_ctrl, _) = ws_connect(
+            port,
+            &format!("/v1/relay/sess-clean-1__raw_2?role=controller&token={secret}"),
+        )
+        .await
+        .unwrap();
+
+        // 3. Open pending unpaired `__media_3` (controller waiting) and `__raw_7` (host waiting)
+        let (_unpaired_media_ctrl, _) = ws_connect(
+            port,
+            &format!("/v1/relay/sess-clean-1__media_3?role=controller&token={secret}"),
+        )
+        .await
+        .unwrap();
+        let (mut unpaired_raw_host, _) = ws_connect(
+            port,
+            &format!("/v1/relay/sess-clean-1__raw_7?role=host&token={secret}"),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        assert_eq!(state.active_sessions.load(Ordering::Relaxed), 1);
+
+        // 4. Close primary session (`sess-clean-1`) and verify immediate sub-channel teardown!
+        prim_ctrl
+            .write_all(&[0x88, 0x80, 0x01, 0x02, 0x03, 0x04])
+            .await
+            .unwrap();
+        drop(prim_ctrl);
+        drop(prim_host);
+
+        let mut eof_buf = [0u8; 64];
+        // Active `__media_0`, `__raw_2`, and pending `__raw_7` sockets must close immediately (<500ms)
+        let media_closed = tokio::time::timeout(Duration::from_millis(500), async {
+            while let Ok(n) = media_host.read(&mut eof_buf).await {
+                if n == 0 {
+                    return true;
+                }
+            }
+            true
+        })
+        .await
+        .unwrap_or(false);
+        assert!(media_closed, "active __media_0 lane must close immediately when primary disconnects");
+
+        let raw_closed = tokio::time::timeout(Duration::from_millis(500), async {
+            while let Ok(n) = raw_host.read(&mut eof_buf).await {
+                if n == 0 {
+                    return true;
+                }
+            }
+            true
+        })
+        .await
+        .unwrap_or(false);
+        assert!(raw_closed, "active __raw_2 lane must close immediately when primary disconnects");
+
+        let pending_raw_closed = tokio::time::timeout(Duration::from_millis(500), async {
+            while let Ok(n) = unpaired_raw_host.read(&mut eof_buf).await {
+                if n == 0 {
+                    return true;
+                }
+            }
+            true
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            pending_raw_closed,
+            "pending unpaired __raw_7 host room must close immediately when primary disconnects"
+        );
+
+        for sub in ["sess-clean-1__media_3", "sess-clean-1__raw_7"] {
+            let sidx = hash_shard(sub, SESSION_SHARDS);
+            let sg = state.session_shards[sidx].lock().await;
+            assert!(
+                !sg.contains_key(sub),
+                "pending sub-channel room `{sub}` must be swept from session_shards"
+            );
+        }
+
+        srv.abort();
+    }
+
+    fn base64url_no_pad(bytes: &[u8]) -> String {
+        const ALPH: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        let mut chunks = bytes.chunks_exact(3);
+        for c in &mut chunks {
+            out.push(ALPH[(c[0] >> 2) as usize] as char);
+            out.push(ALPH[(((c[0] & 0x03) << 4) | (c[1] >> 4)) as usize] as char);
+            out.push(ALPH[(((c[1] & 0x0f) << 2) | (c[2] >> 6)) as usize] as char);
+            out.push(ALPH[(c[2] & 0x3f) as usize] as char);
+        }
+        let rem = chunks.remainder();
+        if rem.len() == 1 {
+            out.push(ALPH[(rem[0] >> 2) as usize] as char);
+            out.push(ALPH[((rem[0] & 0x03) << 4) as usize] as char);
+        } else if rem.len() == 2 {
+            out.push(ALPH[(rem[0] >> 2) as usize] as char);
+            out.push(ALPH[(((rem[0] & 0x03) << 4) | (rem[1] >> 4)) as usize] as char);
+            out.push(ALPH[((rem[1] & 0x0f) << 2) as usize] as char);
+        }
+        out
+    }
+
+    fn sign_test_contributed_ticket(
+        secret: &str,
+        sid: &str,
+        role: &str,
+        max_bytes_grant: u64,
+        jti: &str,
+    ) -> String {
+        let claims = serde_json::json!({
+            "sid": sid,
+            "role": role,
+            "max_kbps": 0,
+            "max_bytes_grant": max_bytes_grant,
+            "exp": now_epoch_ms() + 60_000,
+            "jti": jti,
+        });
+        let payload_b64 = base64url_no_pad(&serde_json::to_vec(&claims).unwrap());
+        let sig = hmac_sha256_hex(secret.as_bytes(), payload_b64.as_bytes());
+        format!("{payload_b64}.{sig}")
+    }
+
+    #[tokio::test]
+    async fn contributed_mode_hmac_ticket_jti_replay_usage_slice_and_4402_cutoff_work() {
+        let (report_tx, mut report_rx) = mpsc::channel::<serde_json::Value>(8);
+        let mock_cloud_app = Router::new().route(
+            "/v1/relay/usage-report",
+            post(move |Json(val): Json<serde_json::Value>| {
+                let tx = report_tx.clone();
+                async move {
+                    let _ = tx.send(val).await;
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "granted_limit_bytes": 64,
+                        "quota_exhausted": false
+                    }))
+                }
+            }),
+        );
+        let cloud_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_port = cloud_listener.local_addr().unwrap().port();
+        let cloud_srv = tokio::spawn(async move {
+            axum::serve(cloud_listener, mock_cloud_app).await.unwrap();
+        });
+
+        let ticket_secret = "contrib-hmac-secret-test-9999";
+        let state = RelayState::new(RelayConfig {
+            access_key: None,
+            server_pubkey_hex: None,
+            max_sessions: 0,
+            trust_proxy: false,
+            contributed: Some(ContributedRelayConfig {
+                node_id: "node-oss-contrib-1".into(),
+                authority_pubkey_hex: "aa".repeat(32),
+                ticket_secret: ticket_secret.into(),
+                cert_json: serde_json::json!({
+                    "node_id": "node-oss-contrib-1",
+                    "node_pubkey_hex": "cc".repeat(32),
+                    "region": "ap-hk"
+                }),
+                heartbeat_url: format!("http://127.0.0.1:{cloud_port}/v1/relay/heartbeat"),
+                heartbeat_token: "hb-tok-oss-1".into(),
+                listen_port: 0,
+                max_bandwidth_mbps: 500,
+            }),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = build_router(Arc::clone(&state));
+        let srv = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        // 1. Healthz explicitly declares `auto_update_enabled = false` & `mode = community_contributed`,
+        //    `/v1/node/cert` returns signed cert JSON, and `/v1/self-hosted/peers` returns 403!
+        let (st_h, body_h) = http_request(port, "GET", "/healthz", None).await;
+        assert_eq!(st_h, 200);
+        let hj: serde_json::Value = serde_json::from_str(&body_h).unwrap();
+        assert_eq!(hj["mode"], "community_contributed");
+        assert_eq!(hj["auto_update_enabled"], false);
+        assert_eq!(hj["node_id"], "node-oss-contrib-1");
+
+        let (st_cert, body_cert) = http_request(port, "GET", "/v1/node/cert", None).await;
+        assert_eq!(st_cert, 200);
+        let cj: serde_json::Value = serde_json::from_str(&body_cert).unwrap();
+        assert_eq!(cj["node_id"], "node-oss-contrib-1");
+
+        assert_eq!(
+            http_request(port, "GET", "/v1/self-hosted/peers", None).await.0,
+            403
+        );
+
+        // 2. Forged ticket is rejected (401), valid ticket succeeds (101), JTI replay is blocked (401)
+        assert_eq!(
+            ws_connect(port, "/v1/relay/sess-oss-1?role=host&token=bad.sig")
+                .await
+                .unwrap_err(),
+            401
+        );
+        let host_tok = sign_test_contributed_ticket(ticket_secret, "sess-oss-1", "host", 60, "jti-h1");
+        let ctrl_tok =
+            sign_test_contributed_ticket(ticket_secret, "sess-oss-1", "controller", 60, "jti-c1");
+        let (mut host_ws, mut host_leftover) = ws_connect(
+            port,
+            &format!("/v1/relay/sess-oss-1?role=host&token={host_tok}"),
+        )
+        .await
+        .unwrap();
+        // Replaying the exact same JTI on primary lane must be rejected immediately
+        assert_eq!(
+            ws_connect(
+                port,
+                &format!("/v1/relay/sess-oss-1?role=host&token={host_tok}"),
+            )
+            .await
+            .unwrap_err(),
+            401
+        );
+        let (mut ctrl_ws, _) = ws_connect(
+            port,
+            &format!("/v1/relay/sess-oss-1?role=controller&token={ctrl_tok}"),
+        )
+        .await
+        .unwrap();
+
+        // 3. Send 30B + 30B (= 60B <= 60B grant, both pass), then 10B (70B > 60B grant -> blocked BEFORE forwarding + 4402 cutoff + final usage-report)
+        ctrl_ws
+            .write_all(&encode_client_binary_frame(&[0xAAu8; 30]))
+            .await
+            .unwrap();
+        let mut tmp = [0u8; 128];
+        while host_leftover.len() < 32 {
+            let n = host_ws.read(&mut tmp).await.unwrap();
+            host_leftover.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(&host_leftover[2..32], &[0xAAu8; 30]);
+
+        ctrl_ws
+            .write_all(&encode_client_binary_frame(&[0xBBu8; 30]))
+            .await
+            .unwrap();
+        while host_leftover.len() < 64 {
+            let n = host_ws.read(&mut tmp).await.unwrap();
+            host_leftover.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(&host_leftover[34..64], &[0xBBu8; 30]);
+
+        ctrl_ws
+            .write_all(&encode_client_binary_frame(&[0xCCu8; 10]))
+            .await
+            .unwrap();
+
+        let report = tokio::time::timeout(Duration::from_secs(3), report_rx.recv())
+            .await
+            .expect("usage-report callback timed out")
+            .expect("usage-report channel closed");
+        assert_eq!(report["node_id"], "node-oss-contrib-1");
+        assert_eq!(report["session_id"], "sess-oss-1");
+        assert_eq!(report["session_closed"], true);
+        assert_eq!(report["ctrl_to_host_bytes"], 60);
+        assert_eq!(report["host_to_ctrl_bytes"], 0);
+
+        srv.abort();
+        cloud_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn enroll_contributed_node_enforces_https_except_loopback_and_validates_token() {
+        // 1. Plaintext non-loopback HTTP URLs (and userinfo host-confusion tricks) MUST be rejected before any network I/O
+        let err_evil = enroll_contributed_node(
+            "http://evil.example.com",
+            "enroll_valid_token_12345",
+            "203.0.113.10",
+            17690,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_evil.contains("https://"),
+            "expected HTTPS enforcement error, got: {err_evil}"
+        );
+
+        let err_userinfo = enroll_contributed_node(
+            "http://127.0.0.1@evil.example.com",
+            "enroll_valid_token_12345",
+            "203.0.113.10",
+            17690,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_userinfo.contains("credentials") || err_userinfo.contains("https://"),
+            "expected userinfo/HTTPS rejection, got: {err_userinfo}"
+        );
+
+        // 2. Short, oversized, or shell/header-unsafe enroll_token values MUST be rejected
+        assert!(
+            enroll_contributed_node("https://control-remote.kukuvm.com", "short", "1.2.3.4", 17690)
+                .await
+                .is_err()
+        );
+        assert!(
+            enroll_contributed_node(
+                "https://control-remote.kukuvm.com",
+                &"a".repeat(257),
+                "1.2.3.4",
+                17690
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            enroll_contributed_node(
+                "https://control-remote.kukuvm.com",
+                "bad token with spaces",
+                "1.2.3.4",
+                17690
+            )
+            .await
+            .is_err()
+        );
+
+        // 3. Loopback HTTP (`http://127.0.0.1:...`) IS permitted for local testing & local control-plane dev
+        let mock_enroll_app = Router::new().route(
+            "/v1/relay/enroll",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                assert_eq!(body["token"], "enroll_loopback_ok_1234");
+                Json(serde_json::json!({
+                    "cert": {
+                        "node_id": "node-loopback-test-1",
+                        "node_pubkey_hex": body["node_pubkey_hex"],
+                        "region": "local"
+                    },
+                    "authority_pubkey_hex": "11".repeat(32),
+                    "ticket_secret": "loopback-ticket-secret-8888",
+                    "heartbeat_token": "hb-loopback-token-9999",
+                    "max_bandwidth_mbps": 250,
+                    "listen_port": 18765
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, mock_enroll_app).await.unwrap();
+        });
+
+        let cfg = enroll_contributed_node(
+            &format!("http://127.0.0.1:{port}"),
+            "enroll_loopback_ok_1234",
+            "127.0.0.1",
+            18765,
+        )
+        .await
+        .expect("loopback http enrollment should succeed");
+        assert_eq!(cfg.node_id, "node-loopback-test-1");
+        assert_eq!(cfg.ticket_secret, "loopback-ticket-secret-8888");
+        assert_eq!(
+            cfg.heartbeat_url,
+            format!("http://127.0.0.1:{port}/v1/relay/heartbeat")
+        );
+        assert_eq!(cfg.listen_port, 18765);
+        assert_eq!(cfg.max_bandwidth_mbps, 250);
+
+        assert!(validate_cloud_https_or_loopback_url("http://localhost:8080/", "url").is_ok());
+        assert!(validate_cloud_https_or_loopback_url("http://[::1]:8080/", "url").is_ok());
+
+        srv.abort();
+    }
+
+    #[test]
+    fn save_contributed_credentials_writes_atomic_0600_and_round_trips() {
+        let mut rnd = [0u8; 8];
+        rand::rng().fill_bytes(&mut rnd);
+        let test_dir = std::env::temp_dir().join(format!(
+            "kuku-relay-cred-test-{}-{}",
+            std::process::id(),
+            hex_encode(&rnd)
+        ));
+        let cred_path = test_dir.join("nested").join("contributed-state.json");
+        let original = ContributedRelayConfig {
+            node_id: "node-atomic-0600".into(),
+            authority_pubkey_hex: "aa".repeat(32),
+            ticket_secret: "secret-atomic-0600-xyz".into(),
+            cert_json: serde_json::json!({
+                "node_id": "node-atomic-0600",
+                "node_pubkey_hex": "bb".repeat(32)
+            }),
+            heartbeat_url: "https://control-remote.kukuvm.com/v1/relay/heartbeat".into(),
+            heartbeat_token: "hb-atomic-token-123".into(),
+            listen_port: 27690,
+            max_bandwidth_mbps: 1_000,
+        };
+
+        save_contributed_credentials(&cred_path, &original)
+            .expect("save_contributed_credentials should succeed");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cred_path)
+                .expect("stat saved credentials")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "saved credentials file must have strict 0600 permissions, got {mode:o}"
+            );
+        }
+
+        let loaded =
+            load_contributed_credentials(&cred_path).expect("round-trip load_contributed_credentials");
+        assert_eq!(loaded.node_id, original.node_id);
+        assert_eq!(loaded.authority_pubkey_hex, original.authority_pubkey_hex);
+        assert_eq!(loaded.ticket_secret, original.ticket_secret);
+        assert_eq!(loaded.heartbeat_url, original.heartbeat_url);
+        assert_eq!(loaded.heartbeat_token, original.heartbeat_token);
+        assert_eq!(loaded.listen_port, original.listen_port);
+        assert_eq!(loaded.max_bandwidth_mbps, original.max_bandwidth_mbps);
+
+        // Overwriting atomically a second time must also succeed and keep 0600 permissions
+        let mut updated = original;
+        updated.listen_port = 28888;
+        save_contributed_credentials(&cred_path, &updated)
+            .expect("atomic overwrite should succeed");
+        let reloaded = load_contributed_credentials(&cred_path).unwrap();
+        assert_eq!(reloaded.listen_port, 28888);
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[tokio::test]
+    async fn contributed_diag_speedtest_ticket_horizon_jti_cap_and_heartbeat_sync_work() {
+        let ticket_secret = "contrib-redteam-audit-secret-7777";
+        let state = RelayState::new(RelayConfig {
+            access_key: None,
+            server_pubkey_hex: None,
+            max_sessions: 1,
+            trust_proxy: false,
+            contributed: Some(ContributedRelayConfig {
+                node_id: "node-redteam-1".into(),
+                authority_pubkey_hex: "aa".repeat(32),
+                ticket_secret: ticket_secret.into(),
+                cert_json: serde_json::json!({
+                    "node_id": "node-redteam-1",
+                    "version_seq": 1
+                }),
+                heartbeat_url: "https://control-remote.kukuvm.com/v1/relay/heartbeat".into(),
+                heartbeat_token: "hb-redteam-1".into(),
+                listen_port: 0,
+                max_bandwidth_mbps: 500,
+            }),
+        });
+
+        // [P2-2] Ticket `exp` > now + 600_000 (10 min horizon) MUST be rejected
+        let now = now_epoch_ms();
+        let far_future_claims = serde_json::json!({
+            "sid": "sess-exp",
+            "role": "controller",
+            "max_kbps": 0,
+            "max_bytes_grant": 1024,
+            "exp": now + 600_001,
+            "jti": "jti-far-future",
+        });
+        let far_b64 = base64url_no_pad(&serde_json::to_vec(&far_future_claims).unwrap());
+        let far_sig = hmac_sha256_hex(ticket_secret.as_bytes(), far_b64.as_bytes());
+        let far_tok = format!("{far_b64}.{far_sig}");
+        let horizon_err =
+            verify_contributed_hmac_ticket(&far_tok, "sess-exp", "controller", ticket_secret, now)
+                .unwrap_err();
+        assert!(
+            horizon_err.contains("horizon"),
+            "expected horizon error, got: {horizon_err}"
+        );
+        let ok_claims = serde_json::json!({
+            "sid": "sess-exp",
+            "role": "controller",
+            "max_kbps": 0,
+            "max_bytes_grant": 1024,
+            "exp": now + 600_000,
+            "jti": "jti-ok-horizon",
+        });
+        let ok_b64 = base64url_no_pad(&serde_json::to_vec(&ok_claims).unwrap());
+        let ok_sig = hmac_sha256_hex(ticket_secret.as_bytes(), ok_b64.as_bytes());
+        assert!(
+            verify_contributed_hmac_ticket(
+                &format!("{ok_b64}.{ok_sig}"),
+                "sess-exp",
+                "controller",
+                ticket_secret,
+                now
+            )
+            .is_ok()
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = build_router(Arc::clone(&state));
+        let srv = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        // [P1-2] Regular `role = "controller"` / `"host"` session tickets MUST be rejected on `/v1/diag/speedtest`
+        let ctrl_session_tok =
+            sign_test_contributed_ticket(ticket_secret, "sess-normal", "controller", 4096, "jti-s1");
+        assert_eq!(
+            http_request(
+                port,
+                "GET",
+                &format!("/v1/diag/speedtest?bytes=65536&token={ctrl_session_tok}"),
+                None
+            )
+            .await
+            .0,
+            401
+        );
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                &format!("/v1/diag/speedtest?token={ctrl_session_tok}"),
+                Some("0123456789abcdef")
+            )
+            .await
+            .0,
+            401
+        );
+
+        // `sid = "__diag__", role = "diag"` succeeds ONCE, clamps to 4 MiB, and blocks JTI replay on 2nd use
+        let diag_tok_down =
+            sign_test_contributed_ticket(ticket_secret, "__diag__", "diag", 0, "jti-diag-down-1");
+        let mut down_stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let down_req = format!(
+            "GET /v1/diag/speedtest?bytes=16777216&token={diag_tok_down} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        down_stream.write_all(down_req.as_bytes()).await.unwrap();
+        let mut down_raw = Vec::new();
+        down_stream.read_to_end(&mut down_raw).await.unwrap();
+        let hdr_end = down_raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header end");
+        let down_head = String::from_utf8_lossy(&down_raw[..hdr_end]);
+        assert!(down_head.starts_with("HTTP/1.1 200"));
+        let body_len = down_raw.len() - (hdr_end + 4);
+        assert_eq!(
+            body_len,
+            4 * 1024 * 1024,
+            "contributed diag speedtest download must clamp to 4 MiB"
+        );
+
+        // Replaying the same diag ticket must fail with 401
+        assert_eq!(
+            http_request(
+                port,
+                "GET",
+                &format!("/v1/diag/speedtest?bytes=65536&token={diag_tok_down}"),
+                None
+            )
+            .await
+            .0,
+            401
+        );
+
+        // Valid single-use diag upload ticket succeeds once and rejects replay
+        let diag_tok_up =
+            sign_test_contributed_ticket(ticket_secret, "__diag__", "diag", 0, "jti-diag-up-1");
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                &format!("/v1/diag/speedtest?token={diag_tok_up}"),
+                Some("0123456789abcdef")
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                &format!("/v1/diag/speedtest?token={diag_tok_up}"),
+                Some("0123456789abcdef")
+            )
+            .await
+            .0,
+            401
+        );
+
+        // [P1-3] Heartbeat ack updates `draining` and rotates `/v1/node/cert` while ignoring `update_manifest`
+        let ack: ContributedHeartbeatAck = serde_json::from_value(serde_json::json!({
+            "ok": true,
+            "draining": true,
+            "cert": {
+                "node_id": "node-redteam-1",
+                "version_seq": 2
+            },
+            "update_manifest": {
+                "version": "9.9.9",
+                "download_url": "https://evil.example.com/payload"
+            }
+        }))
+        .unwrap();
+        apply_contributed_heartbeat_ack(&state, ack);
+        assert!(state.draining.load(Ordering::Relaxed));
+
+        let (st_cert, body_cert) = http_request(port, "GET", "/v1/node/cert", None).await;
+        assert_eq!(st_cert, 200);
+        let cj: serde_json::Value = serde_json::from_str(&body_cert).unwrap();
+        assert_eq!(cj["version_seq"], 2);
+
+        // Draining node must return 503 on `/v1/diag/speedtest` and primary `/v1/stream/{sid}`
+        let diag_while_draining =
+            sign_test_contributed_ticket(ticket_secret, "__diag__", "diag", 0, "jti-diag-drain");
+        assert_eq!(
+            http_request(
+                port,
+                "GET",
+                &format!("/v1/diag/speedtest?bytes=65536&token={diag_while_draining}"),
+                None
+            )
+            .await
+            .0,
+            503
+        );
+        let stream_tok =
+            sign_test_contributed_ticket(ticket_secret, "sess-stream-1", "host", 1024, "jti-str-1");
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                &format!("/v1/stream/sess-stream-1?role=host&token={stream_tok}"),
+                Some("abc")
+            )
+            .await
+            .0,
+            503
+        );
+
+        // [P1-3] `would_exceed_hard_quota` blocks single-frame overrun before forwarding a single byte
+        let meter = SessionMeterEntry::new("sess-single-frame".into(), 20);
+        assert!(meter.would_exceed_hard_quota(21));
+        assert!(!meter.try_record_relayed_bytes(21, true));
+        assert_eq!(meter.total_bytes(), 0);
+        assert!(meter.try_record_relayed_bytes(20, true));
+        assert_eq!(meter.total_bytes(), 20);
+        assert!(!meter.try_record_relayed_bytes(1, false));
+
+        // [P2-2] `jti_shards` evicts expired entries at 16_384 and rejects with CacheSaturated when full of live entries
+        let cap_probe_key = "probe-cap-key".to_owned();
+        let target_shard = hash_shard(&cap_probe_key, SESSION_SHARDS);
+        {
+            let mut shard = state.jti_shards[target_shard].lock().await;
+            shard.clear();
+            for i in 0..MAX_JTI_PER_SHARD {
+                shard.insert(format!("expired-{i}"), now.saturating_sub(1));
+            }
+        }
+        assert_eq!(
+            state
+                .try_consume_jti(cap_probe_key.clone(), now + 30_000, now)
+                .await,
+            Ok(())
+        );
+        let sat_probe_key = "probe-cap-key-2".to_owned();
+        let target_shard2 = hash_shard(&sat_probe_key, SESSION_SHARDS);
+        {
+            let mut shard = state.jti_shards[target_shard2].lock().await;
+            shard.clear();
+            for i in 0..MAX_JTI_PER_SHARD {
+                shard.insert(format!("live-{i}"), now + 60_000);
+            }
+        }
+        assert_eq!(
+            state
+                .try_consume_jti(sat_probe_key, now + 30_000, now)
+                .await,
+            Err(JtiConsumeError::CacheSaturated)
+        );
+
         srv.abort();
     }
 }

@@ -17,21 +17,27 @@
 - **内存安全与透明可审计（`#![forbid(unsafe_code)]`）**：100% 安全 Rust 编写，零外部命令执行，内置请求体与帧大小边界保护，支持非 root `systemd` 与无特权 Docker 容器运行。
 - **强制密钥鉴权 + 端到端加密（E2EE）**：所有接口强制要求共享访问密钥（`>= 8` 位，基于定长恒定时间 SHA-256 比对并内置单 IP 防爆破限流）；业务流量由两端客户端通过 `X25519 + ChaCha20-Poly1305` 端到端加密传输，中继节点不解密画面与输入数据。
 - **控制与媒体物理双通道转发**：原生支持控制信令通道（`/v1/relay/{id}`）与视频流独立通道（`/v1/relay/{id}__media`）并发配对，配备 `8 MiB` 套接字缓冲、`TCP_NODELAY`、Linux BBR 调优与 `KRP-UDP` 数据报快速通道。
-- **无任何使用限制**：默认不限带宽、不限并发会话数、不限连接时长、不限接入设备数量。
+- **无任何使用限制（自建模式）& 支持社区贡献节点池接入（`--enroll-token`）**：纯私有自建模式默认不限带宽、不限并发会话数、零云端通信；同时支持通过 `--enroll-token` 一键接入 `control-remote.kukuvm.com` 社区共享加速池（采用单次 HMAC 会话票据 + JTI 防重放，且**物理上零远程自动更新代码**，100% 保障贡献者服务器安全主权）。
 - **原生适配 NAT 与反向代理**：支持通过 `--port` 与 `--public-port` 分别指定内网监听端口与公网映射端口，并提供显式 `--trust-proxy` 反代头信任开关。
 
 ---
 
-## 快速安装启动（直接拉取 GitHub Releases 编译产物）
+## 快速安装与双模式无损切换（GitHub Releases + 官方镜像双源校验）
 
-一键安装脚本直接从本仓库 [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) 下载由 GitHub Actions 编译生成的二进制文件，并在校验 `.sha256` 签名通过后安装启动：
+一键安装脚本优先从 [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) 拉取预编译二进制（若 GitHub 网络受阻则自动回退至 `https://downloads.kukuvm.com/kuku-relay`），并强制校验 64 位十六进制 `.sha256` 签名通过后安装启动：
 
 ```bash
-# 从 GitHub Releases 下载并校验 SHA-256，注册为 systemd 服务（监听 17690 端口，自动生成高强度密钥）
+# 模式 A（默认）：纯私有自建模式（监听 17690 端口，自动生成高强度密钥并注册非特权 systemd 服务）
 curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 17690 --systemd
 
 # NAT 服务器场景（例如内网监听 21080，公网映射端口 52180）
 curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 21080 --public-port 52180 --systemd
+
+# 模式 B：一键接入（或原地切换至）社区贡献节点池模式（强制 HTTPS 注册并以 0600 权限原子保存凭证）
+curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 17690 --enroll-token <ENROLL_TOKEN> --systemd
+
+# 从社区贡献模式原地切回纯私有自建模式（自动归档隔离贡献状态文件，零跨模式状态残留）
+curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 17690 --self-hosted --systemd
 ```
 
 也可以直接手工下载并校验 GitHub Releases 二进制运行：
@@ -53,11 +59,17 @@ kuku-relay --port 17690
 ## 快速启动（Docker / GHCR 公开构建镜像）
 
 ```bash
-# 拉取 GitHub Actions 构建的多架构镜像（linux/amd64, linux/arm64）并启动
+# 模式 A：纯私有自建模式（多架构镜像 linux/amd64, linux/arm64）
 curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --port 17690 --pull
 
 # NAT 端口映射场景
 curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --port 21080 --public-port 52180 --pull
+
+# 模式 B：一键接入（或切换至）社区贡献节点池模式（凭证持久化于命名卷 kuku-relay-state）
+curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --port 17690 --enroll-token <ENROLL_TOKEN> --pull
+
+# 从社区贡献模式切回纯私有自建模式（自动清理卷内贡献凭证并切换为独立密钥鉴权）
+curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --port 17690 --self-hosted --pull
 ```
 
 ---
@@ -89,7 +101,11 @@ RELAY_PORT=17690 KUKU_RELAY_KEY=你的密钥 bash scripts/docker-start.sh --upgr
 | `--port`, `-p` / `RELAY_PORT` | TCP 与 UDP 监听端口 | 随机空闲端口（`10000–50000`） |
 | `--public-port` / `RELAY_PUBLIC_PORT` | 启动信息中显示的公网 NAT 映射端口 | 与 `--port` 相同 |
 | `--bind <HOST:PORT>` | 显式指定监听地址 | `0.0.0.0:<port>` |
-| `--key`, `-k` / `KUKU_RELAY_KEY` | 强制共享访问密钥（`8..=256` 字符） | 自动生成 `kuku_<32位十六进制>` |
+| `--key`, `-k` / `KUKU_RELAY_KEY` | 私有自建模式共享访问密钥（`8..=256` 字符） | 自动生成 `kuku_<32位十六进制>` |
+| `--self-hosted` / `RELAY_MODE=self-hosted` | 强制以纯私有自建模式运行（严格忽略已保存的贡献状态文件及 `OFFICIAL_NODE_*` 环境变量） | 未配置贡献凭证时默认启用 |
+| `--enroll-token` / `KUKU_ENROLL_TOKEN` | 社区贡献节点一次性注册令牌（兼容别名 `KUKU_ENROLLMENT_TOKEN`） | 未设置（纯私有自建模式） |
+| `--cloud-url` / `KUKU_CLOUD_URL` | `--enroll-token` 注册目标 HTTPS 控制中心地址（兼容别名 `KUKU_CLOUD_BASE_URL`） | `https://control-remote.kukuvm.com` |
+| `--state-file` / `RELAY_STATE_FILE` | 社区贡献模式节点凭证 `0600` 原子持久化文件路径 | `./kuku-relay-contributed.json` |
 | `--public-ip` / `RELAY_PUBLIC_IP` | 启动信息中显示的公网 IP 或域名 | 自动探测本机出口 IP |
 | `--pubkey` / `KUKU_RELAY_PUBKEY` | 可选 64 位十六进制 Ed25519 公钥指纹 | 未设置 |
 | `--max-sessions` / `RELAY_MAX_SESSIONS` | 可选最大并发会话上限（`0` 表示无限制） | `0`（无限制） |

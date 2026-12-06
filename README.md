@@ -17,21 +17,27 @@ All release binaries and container images in [GitHub Releases](https://github.co
 - **Memory-Safe & Auditable (`#![forbid(unsafe_code)]`)**: 100% safe Rust with zero subprocess execution, bounded HTTP/WebSocket payloads, and hardened non-root `systemd` / Docker sandboxing.
 - **Mandatory Access Key + End-to-End Encryption**: Every endpoint requires a shared Access Key (`>= 8` characters) verified via constant-time SHA-256 comparison with per-IP brute-force rate limiting (`429`). Payloads are end-to-end encrypted (`X25519 + ChaCha20-Poly1305`) between endpoints so the relay never inspects screen frames or input events.
 - **Dual-Channel Zero-Copy Transport**: Supports simultaneous separated control (`/v1/relay/{id}`) and media (`/v1/relay/{id}__media`) WebSocket lanes with `8 MiB` socket buffers, `TCP_NODELAY`, Linux BBR tuning, and the `KRP-UDP` datagram fast-path.
-- **Unlimited Capacity**: No bandwidth throttling, session count caps, or session duration limits by default.
+- **Dual Operating Modes (Private Self-Hosted & Community Contributed Pool)**: Run completely air-gapped with a shared `--key` (unlimited bandwidth/sessions, zero cloud telemetry), or pass `--enroll-token` from `control-remote.kukuvm.com` to join the community-contributed relay pool with HMAC-SHA256 per-session tickets, JTI anti-replay, and **physically zero remote self-update code**.
 - **NAT & Reverse-Proxy Ready**: Native `--port` and `--public-port` support for NAT VPS environments, plus opt-in `--trust-proxy` for local reverse proxies.
 
 ---
 
 ## Quick Start (GitHub Releases One-Click Script)
 
-The installer downloads the prebuilt binary compiled by GitHub Actions from [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) and verifies its `.sha256` checksum before starting:
+The installer downloads the prebuilt binary from [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) (automatically falling back to `https://downloads.kukuvm.com/kuku-relay` when GitHub is unreachable) and strictly verifies its 64-hex `.sha256` checksum before starting:
 
 ```bash
-# Install from GitHub Releases, verify SHA-256, and start as a systemd service on port 17690
+# Mode A (Default): Private Self-Hosted Mode on port 17690
 curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 17690 --systemd
 
 # NAT VPS mapping (internal port 21080 mapped from external port 52180)
 curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 21080 --public-port 52180 --systemd
+
+# Mode B: Join (or switch into) Community Contributed Pool Mode via single-use token
+curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 17690 --enroll-token <ENROLL_TOKEN> --systemd
+
+# Switch back in-place from Contributed Mode -> Private Self-Hosted Mode (archives contributed state cleanly)
+curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 17690 --self-hosted --systemd
 ```
 
 Or download and verify the GitHub Release binary directly:
@@ -53,11 +59,17 @@ Copy the printed **`Server URL`** (`ws://<host>:<port>`) and **`Access Key`** in
 ## Quick Start (Docker / GHCR)
 
 ```bash
-# Pull GitHub Actions-built multi-arch image (linux/amd64, linux/arm64) and launch
+# Mode A: Private Self-Hosted Mode (multi-arch linux/amd64 & linux/arm64)
 curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --port 17690 --pull
 
 # NAT port mapping
 curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --port 21080 --public-port 52180 --pull
+
+# Mode B: Join (or switch into) Community Contributed Pool Mode (persists credentials in volume kuku-relay-state)
+curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --port 17690 --enroll-token <ENROLL_TOKEN> --pull
+
+# Switch container back to Private Self-Hosted Mode (wipes contributed state in volume)
+curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --port 17690 --self-hosted --pull
 ```
 
 ---
@@ -89,7 +101,11 @@ RELAY_PORT=17690 KUKU_RELAY_KEY=your-saved-key bash scripts/docker-start.sh --up
 | `--port`, `-p` / `RELAY_PORT` | TCP & UDP listen port | Random free port (`10000–50000`) |
 | `--public-port` / `RELAY_PUBLIC_PORT` | External NAT port shown in `Server URL` | Same as `--port` |
 | `--bind <HOST:PORT>` | Explicit bind address | `0.0.0.0:<port>` |
-| `--key`, `-k` / `KUKU_RELAY_KEY` | Mandatory shared Access Key (`8..=256` chars) | Auto-generated `kuku_<32hex>` |
+| `--key`, `-k` / `KUKU_RELAY_KEY` | Shared Access Key (`8..=256` chars) in Private Self-Hosted Mode | Auto-generated `kuku_<32hex>` |
+| `--self-hosted` / `RELAY_MODE=self-hosted` | Force Private Self-Hosted Mode (ignores any saved contributed state or `OFFICIAL_NODE_*` env) | Enabled when no contributed config is active |
+| `--enroll-token` / `KUKU_ENROLL_TOKEN` | Single-use enrollment token to join Community Contributed Pool (alias: `KUKU_ENROLLMENT_TOKEN`) | Unset (Private Self-Hosted Mode) |
+| `--cloud-url` / `KUKU_CLOUD_URL` | HTTPS control plane URL used with `--enroll-token` (alias: `KUKU_CLOUD_BASE_URL`) | `https://control-remote.kukuvm.com` |
+| `--state-file` / `RELAY_STATE_FILE` | Atomic `0600` credentials persistence file path in Contributed Mode | `./kuku-relay-contributed.json` |
 | `--public-ip` / `RELAY_PUBLIC_IP` | Public IP or domain shown in startup summary | Auto-detected outbound IP |
 | `--pubkey` / `KUKU_RELAY_PUBKEY` | Optional 64-hex Ed25519 public key fingerprint | Unset |
 | `--max-sessions` / `RELAY_MAX_SESSIONS` | Optional concurrent session ceiling (`0` = unlimited) | `0` (Unlimited) |
