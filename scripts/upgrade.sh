@@ -182,7 +182,67 @@ resolve_from_mirror() {
   return 1
 }
 
-if ! resolve_from_github; then
+version_gt() {
+  # Returns 0 (true) if dotted numeric version $1 is strictly newer than $2
+  local a="${1#v}" b="${2#v}"
+  [[ -n "$a" && -n "$b" && "$a" != "$b" ]] || return 1
+  local IFS=.
+  local -a va=($a) vb=($b)
+  local i len="${#va[@]}"
+  (( ${#vb[@]} > len )) && len="${#vb[@]}"
+  for ((i = 0; i < len; i++)); do
+    local na="${va[i]:-0}" nb="${vb[i]:-0}"
+    na="${na%%[^0-9]*}"
+    nb="${nb%%[^0-9]*}"
+    na="${na:-0}"
+    nb="${nb:-0}"
+    if (( 10#$na > 10#$nb )); then return 0; fi
+    if (( 10#$na < 10#$nb )); then return 1; fi
+  done
+  return 1
+}
+
+GH_OK=0
+GH_TAG=""
+GH_VER=""
+GH_URL=""
+GH_SHA=""
+GH_LABEL=""
+if resolve_from_github; then
+  GH_OK=1
+  GH_TAG="$RELEASE_TAG"
+  GH_VER="$CLEAN_REMOTE_VER"
+  GH_URL="$ASSET_URL"
+  GH_SHA="$EXP_SHA"
+  GH_LABEL="$SOURCE_LABEL"
+fi
+
+if [[ "$TARGET_VERSION" == "latest" ]]; then
+  # Compare GitHub Releases and official mirror so nodes always pick the fresher verified build
+  # (e.g. while GitHub Actions CI is still compiling or if GitHub API is stale/blocked).
+  MIR_OK=0
+  if resolve_from_mirror; then
+    MIR_OK=1
+  fi
+  if [[ "$GH_OK" -eq 1 && "$MIR_OK" -eq 1 ]]; then
+    if ! version_gt "$CLEAN_REMOTE_VER" "$GH_VER"; then
+      RELEASE_TAG="$GH_TAG"
+      CLEAN_REMOTE_VER="$GH_VER"
+      ASSET_URL="$GH_URL"
+      EXP_SHA="$GH_SHA"
+      SOURCE_LABEL="$GH_LABEL"
+    fi
+  elif [[ "$GH_OK" -eq 1 ]]; then
+    RELEASE_TAG="$GH_TAG"
+    CLEAN_REMOTE_VER="$GH_VER"
+    ASSET_URL="$GH_URL"
+    EXP_SHA="$GH_SHA"
+    SOURCE_LABEL="$GH_LABEL"
+  elif [[ "$MIR_OK" -eq 0 ]]; then
+    echo "ERROR: Failed to resolve verified release metadata (.sha256) from both GitHub Releases and ${MIRROR_BASE}." >&2
+    exit 1
+  fi
+elif [[ "$GH_OK" -eq 0 ]]; then
   echo "GitHub Releases unavailable; checking official mirror (${MIRROR_BASE})..." >&2
   if ! resolve_from_mirror; then
     echo "ERROR: Failed to resolve verified release metadata (.sha256) from both GitHub Releases and ${MIRROR_BASE}." >&2
@@ -209,6 +269,10 @@ fi
 
 if [[ -n "$CURRENT_SHA" && "$CURRENT_SHA" == "$EXP_SHA" ]]; then
   echo "kuku-relay binary SHA-256 (${CURRENT_SHA}) is already up to date. Nothing to do."
+  exit 0
+fi
+if [[ "$TARGET_VERSION" == "latest" && -n "$CLEAN_REMOTE_VER" && "$CURRENT_VER" =~ ^[0-9]+(\.[0-9]+)+$ ]] && version_gt "$CURRENT_VER" "$CLEAN_REMOTE_VER"; then
+  echo "Installed kuku-relay (${CURRENT_VER}) is already newer than remote '${CLEAN_REMOTE_VER}'. Skipping downgrade (pass --version ${CLEAN_REMOTE_VER} to force)."
   exit 0
 fi
 if [[ -n "$CLEAN_REMOTE_VER" && "$CURRENT_VER" == "$CLEAN_REMOTE_VER" && -z "$CURRENT_SHA" ]]; then

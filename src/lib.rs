@@ -962,8 +962,8 @@ fn decode_base64url(input: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity((clean.len() * 3) / 4);
-    let mut chunks = clean.chunks_exact(4);
-    for c in &mut chunks {
+    let (chunks, rem) = clean.as_chunks::<4>();
+    for c in chunks {
         let a = val(c[0])?;
         let b = val(c[1])?;
         let d = val(c[2])?;
@@ -972,7 +972,6 @@ fn decode_base64url(input: &str) -> Option<Vec<u8>> {
         out.push((b << 4) | (d >> 2));
         out.push((d << 6) | e);
     }
-    let rem = chunks.remainder();
     if rem.len() == 2 {
         let a = val(rem[0])?;
         let b = val(rem[1])?;
@@ -3219,14 +3218,13 @@ mod tests {
         const ALPH: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-        let mut chunks = bytes.chunks_exact(3);
-        for c in &mut chunks {
+        let (chunks, rem) = bytes.as_chunks::<3>();
+        for c in chunks {
             out.push(ALPH[(c[0] >> 2) as usize] as char);
             out.push(ALPH[(((c[0] & 0x03) << 4) | (c[1] >> 4)) as usize] as char);
             out.push(ALPH[(((c[1] & 0x0f) << 2) | (c[2] >> 6)) as usize] as char);
             out.push(ALPH[(c[2] & 0x3f) as usize] as char);
         }
-        let rem = chunks.remainder();
         if rem.len() == 1 {
             out.push(ALPH[(rem[0] >> 2) as usize] as char);
             out.push(ALPH[((rem[0] & 0x03) << 4) as usize] as char);
