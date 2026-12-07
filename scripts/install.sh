@@ -214,17 +214,43 @@ generate_key() {
   fi
 }
 
+version_gt() {
+  local a="${1#v}" b="${2#v}"
+  [[ -n "$a" && -n "$b" && "$a" != "$b" ]] || return 1
+  local IFS=.
+  local -a va=($a) vb=($b)
+  local i len="${#va[@]}"
+  (( ${#vb[@]} > len )) && len="${#vb[@]}"
+  for ((i = 0; i < len; i++)); do
+    local na="${va[i]:-0}" nb="${vb[i]:-0}"
+    na="${na%%[^0-9]*}"
+    nb="${nb%%[^0-9]*}"
+    na="${na:-0}"
+    nb="${nb:-0}"
+    if (( 10#$na > 10#$nb )); then return 0; fi
+    if (( 10#$na < 10#$nb )); then return 1; fi
+  done
+  return 1
+}
+
 download_verified_binary() {
   local plat="$1" dest_bin="$2"
   local gh_url="https://github.com/${REPO_SLUG}/releases/latest/download/kuku-relay-${plat}"
   local mirror_url="${MIRROR_BASE}/kuku-relay-${plat}"
   local sha_re='^[0-9a-f]{64}$'
-  local tmp_bin tmp_sha src_url exp_sha act_sha
+  local tmp_bin tmp_sha src_url exp_sha act_sha gh_ver mir_ver
+  local -a src_candidates=("$gh_url" "$mirror_url")
+
+  gh_ver="$(curl -fsSL --connect-timeout 4 --max-time 8 "https://api.github.com/repos/${REPO_SLUG}/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+  mir_ver="$(curl -fsSL --connect-timeout 4 --max-time 8 "${MIRROR_BASE}/version.json" 2>/dev/null | sed -n 's/.*"version":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+  if [[ -n "$mir_ver" && -n "$gh_ver" ]] && version_gt "$mir_ver" "$gh_ver"; then
+    src_candidates=("$mirror_url" "$gh_url")
+  fi
 
   tmp_bin="$(mktemp "${INSTALL_DIR}/.kuku-relay.XXXXXX")"
   tmp_sha="$(mktemp)"
 
-  for src_url in "$gh_url" "$mirror_url"; do
+  for src_url in "${src_candidates[@]}"; do
     echo "Downloading release binary: ${src_url} ..."
     if curl -fsSL --connect-timeout 8 --max-time 180 "$src_url" -o "$tmp_bin" 2>/dev/null \
       && curl -fsSL --connect-timeout 8 --max-time 30 "${src_url}.sha256" -o "$tmp_sha" 2>/dev/null; then
