@@ -10,6 +10,14 @@ Open-source, high-concurrency dual-channel relay and peer discovery server for *
 
 All release binaries and container images in [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) are built directly from this public repository via [GitHub Actions](./.github/workflows/ci-release.yml) with published `.sha256` checksums.
 
+<p align="center">
+  <img src="./assets/demo-relay-quickstart.gif" alt="KuKu Relay Quick Start & Health Check Demo" width="820" />
+</p>
+
+<p align="center">
+  <img src="./assets/relay-topology.svg" alt="KuKu Relay Zero-Knowledge Dual-Channel Architecture" width="860" />
+</p>
+
 ---
 
 ## Key Capabilities

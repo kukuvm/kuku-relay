@@ -10,6 +10,14 @@
 
 所有预编译安装包与容器镜像均由本公开仓库通过 [GitHub Actions](./.github/workflows/ci-release.yml) 从源码透明构建并发布至 [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest)，随包附带 `.sha256` 校验文件，全流程公开可审计。
 
+<p align="center">
+  <img src="./assets/demo-relay-quickstart.gif" alt="KuKu Relay 启动与健康检查实机动态演示" width="820" />
+</p>
+
+<p align="center">
+  <img src="./assets/relay-topology.svg" alt="KuKu Relay 零知识双通道架构图" width="860" />
+</p>
+
 ---
 
 ## 核心特性
