@@ -464,6 +464,10 @@ fn json_err(code: StatusCode, msg: &str) -> Response {
     (code, Json(serde_json::json!({ "error": msg }))).into_response()
 }
 
+fn boxed_json_err(code: StatusCode, msg: &str) -> Box<Response> {
+    Box::new(json_err(code, msg))
+}
+
 async fn get_or_attach_http_tunnel(
     state: &Arc<RelayState>,
     headers: &HeaderMap,
@@ -471,14 +475,14 @@ async fn get_or_attach_http_tunnel(
     raw_session_id: &str,
     raw_role: &str,
     query_token: &str,
-) -> Result<Arc<HttpRelayTunnelHub>, Response> {
+) -> Result<Arc<HttpRelayTunnelHub>, Box<Response>> {
     let clean_sid = raw_session_id.trim();
     if !is_valid_session_id(clean_sid) {
-        return Err(json_err(StatusCode::BAD_REQUEST, "invalid session_id"));
+        return Err(boxed_json_err(StatusCode::BAD_REQUEST, "invalid session_id"));
     }
     let role = raw_role.trim();
     if role != "controller" && role != "host" {
-        return Err(json_err(
+        return Err(boxed_json_err(
             StatusCode::BAD_REQUEST,
             "role must be 'host' or 'controller'",
         ));
@@ -494,13 +498,13 @@ async fn get_or_attach_http_tunnel(
             if !existing.verify_token(provided) {
                 let (observed_ip, _) = extract_peer_ip(state.trust_proxy, headers, peer_addr);
                 state.record_ip_auth_failure(&observed_ip).await;
-                return Err(json_err(
+                return Err(boxed_json_err(
                     StatusCode::UNAUTHORIZED,
                     "invalid relay session or role token",
                 ));
             }
             if existing.is_closed() {
-                return Err(json_err(StatusCode::GONE, "relay session closed"));
+                return Err(boxed_json_err(StatusCode::GONE, "relay session closed"));
             }
             existing.touch_client_activity();
             return Ok(Arc::clone(existing));
@@ -509,7 +513,7 @@ async fn get_or_attach_http_tunnel(
 
     let (observed_ip, _) = extract_peer_ip(state.trust_proxy, headers, peer_addr);
     if state.is_ip_rate_limited(&observed_ip).await {
-        return Err(json_err(
+        return Err(boxed_json_err(
             StatusCode::TOO_MANY_REQUESTS,
             "too many failed key attempts; temporarily rate limited",
         ));
@@ -519,7 +523,7 @@ async fn get_or_attach_http_tunnel(
 
     let (verified_peer_tok, max_bytes_grant) = if let Some(ref contrib) = state.config.contributed {
         if state.draining.load(Ordering::Relaxed) && !is_substream {
-            return Err(json_err(
+            return Err(boxed_json_err(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "relay node is draining",
             ));
@@ -543,13 +547,13 @@ async fn get_or_attach_http_tunnel(
                             }
                             drop(tunnels);
                             state.record_ip_auth_failure(&observed_ip).await;
-                            return Err(json_err(
+                            return Err(boxed_json_err(
                                 StatusCode::UNAUTHORIZED,
                                 "relay ticket already consumed (replay blocked)",
                             ));
                         }
                         Err(JtiConsumeError::CacheSaturated) => {
-                            return Err(json_err(
+                            return Err(boxed_json_err(
                                 StatusCode::SERVICE_UNAVAILABLE,
                                 "relay anti-replay cache saturated",
                             ));
@@ -560,12 +564,12 @@ async fn get_or_attach_http_tunnel(
             }
             Err(reason) => {
                 state.record_ip_auth_failure(&observed_ip).await;
-                return Err(json_err(StatusCode::UNAUTHORIZED, &reason));
+                return Err(boxed_json_err(StatusCode::UNAUTHORIZED, &reason));
             }
         }
     } else {
         if let Some(resp) = verify_access_key_guarded(state, headers, query_token, &observed_ip).await {
-            return Err(resp);
+            return Err(Box::new(resp));
         }
         (state.expected_key.clone(), 0)
     };
@@ -574,7 +578,7 @@ async fn get_or_attach_http_tunnel(
         && state.max_sessions > 0
         && state.active_sessions.load(Ordering::Relaxed) >= state.max_sessions
     {
-        return Err(json_err(
+        return Err(boxed_json_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "max_sessions ceiling reached",
         ));
@@ -583,7 +587,7 @@ async fn get_or_attach_http_tunnel(
     let mut tunnels = state.http_tunnel_shards[h_sidx].lock().await;
     if let Some(existing) = tunnels.get(&map_key) {
         if !existing.verify_token(provided) {
-            return Err(json_err(
+            return Err(boxed_json_err(
                 StatusCode::UNAUTHORIZED,
                 "invalid relay session or role token",
             ));
@@ -680,7 +684,7 @@ async fn api_http_relay_down_stream(
     .await
     {
         Ok(h) => h,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     hub.ack_downlink(q.ack);
     let my_epoch = hub.claim_stream_epoch();
@@ -757,7 +761,7 @@ async fn api_http_relay_poll(
     .await
     {
         Ok(h) => h,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     hub.ack_downlink(q.ack);
     if q.rewind != 0 {
@@ -821,7 +825,7 @@ async fn api_http_relay_uplink(
     .await
     {
         Ok(h) => h,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     hub.touch_client_activity();
     hub.ack_downlink(q.ack);
