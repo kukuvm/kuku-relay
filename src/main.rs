@@ -33,6 +33,7 @@ fn non_empty_env(name: &str) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StartupModePlan {
     force_self_hosted: bool,
+    force_fresh_enroll: bool,
     allow_env_contributed: bool,
     enroll_token_opt: Option<String>,
     cloud_url: String,
@@ -57,17 +58,22 @@ where
         .or_else(|| cli_flag(args, "--access-key"))
         .or_else(|| cli_flag(args, "-k"))
         .is_some();
+    if cli_has_key && cli_enroll_token.is_some() {
+        return Err("--key and --enroll-token cannot be used together".into());
+    }
 
     let env_mode = get_env("RELAY_MODE")
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     let force_self_hosted = cli_self_hosted
+        || cli_has_key
         || (cli_enroll_token.is_none()
             && matches!(env_mode.as_str(), "self-hosted" | "self_hosted"));
 
     if force_self_hosted {
         return Ok(StartupModePlan {
             force_self_hosted: true,
+            force_fresh_enroll: false,
             allow_env_contributed: false,
             enroll_token_opt: None,
             cloud_url: "https://control-remote.kukuvm.com".to_owned(),
@@ -75,6 +81,7 @@ where
         });
     }
 
+    let force_fresh_enroll = cli_enroll_token.is_some();
     let enroll_token_opt = cli_enroll_token
         .or_else(|| get_env("KUKU_ENROLL_TOKEN"))
         .or_else(|| get_env("KUKU_ENROLLMENT_TOKEN"));
@@ -89,7 +96,7 @@ where
         .map(PathBuf::from)
         .or_else(|| get_env("RELAY_STATE_FILE").map(PathBuf::from))
         .or_else(|| {
-            if enroll_token_opt.is_some() || (!cli_has_key && default_state_path.is_file()) {
+            if enroll_token_opt.is_some() || default_state_path.is_file() {
                 Some(default_state_path.to_path_buf())
             } else {
                 None
@@ -98,7 +105,8 @@ where
 
     Ok(StartupModePlan {
         force_self_hosted: false,
-        allow_env_contributed: !cli_has_key,
+        force_fresh_enroll,
+        allow_env_contributed: true,
         enroll_token_opt,
         cloud_url,
         state_file_opt,
@@ -342,7 +350,7 @@ async fn main() {
                 std::process::exit(1);
             });
 
-    let saved_contrib = if mode_plan.force_self_hosted {
+    let saved_contrib = if mode_plan.force_self_hosted || mode_plan.force_fresh_enroll {
         None
     } else {
         mode_plan
@@ -559,7 +567,7 @@ mod tests {
         assert!(plan_env.state_file_opt.is_none());
         assert!(plan_env.enroll_token_opt.is_none());
 
-        // Passing both --self-hosted and --enroll-token on CLI must fail fast
+        // Passing both --self-hosted and --enroll-token (or --key and --enroll-token) on CLI must fail fast
         assert!(
             resolve_startup_mode(
                 &vec_args(&["kuku-relay", "--self-hosted", "--enroll-token", "tok_12345678"]),
@@ -567,6 +575,44 @@ mod tests {
                 Path::new("/nonexistent/contributed.json"),
             )
             .is_err()
+        );
+        assert!(
+            resolve_startup_mode(
+                &vec_args(&["kuku-relay", "--key", "kuku_secret_1234", "--enroll-token", "tok_12345678"]),
+                |_| None,
+                Path::new("/nonexistent/contributed.json"),
+            )
+            .is_err()
+        );
+
+        // Passing --key alone forces Self-Hosted Mode even if RELAY_STATE_FILE / KUKU_ENROLL_TOKEN exist in env
+        let mut stale_contrib_env = HashMap::new();
+        stale_contrib_env.insert(
+            "RELAY_STATE_FILE".to_owned(),
+            "/var/lib/kuku-relay/contributed-state.json".to_owned(),
+        );
+        stale_contrib_env.insert("KUKU_ENROLL_TOKEN".to_owned(), "old_tok_123456".to_owned());
+        let plan_key_only = resolve_startup_mode(
+            &vec_args(&["kuku-relay", "--key", "my-private-key-123"]),
+            |k| stale_contrib_env.get(k).cloned(),
+            Path::new("/var/lib/kuku-relay/contributed-state.json"),
+        )
+        .unwrap();
+        assert!(plan_key_only.force_self_hosted);
+        assert!(plan_key_only.state_file_opt.is_none());
+
+        // Passing --enroll-token explicitly on CLI sets `force_fresh_enroll = true` so re-enrolling overwrites stale state
+        let plan_fresh_enroll = resolve_startup_mode(
+            &vec_args(&["kuku-relay", "--enroll-token", "new_tok_987654"]),
+            |_| None,
+            Path::new("./kuku-relay-contributed.json"),
+        )
+        .unwrap();
+        assert!(!plan_fresh_enroll.force_self_hosted);
+        assert!(plan_fresh_enroll.force_fresh_enroll);
+        assert_eq!(
+            plan_fresh_enroll.enroll_token_opt.as_deref(),
+            Some("new_tok_987654")
         );
     }
 
