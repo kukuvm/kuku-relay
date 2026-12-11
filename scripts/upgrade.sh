@@ -57,6 +57,7 @@ detect_platform() {
     linux:x86_64|linux:amd64) echo "linux-x86_64" ;;
     linux:aarch64|linux:arm64) echo "linux-aarch64" ;;
     darwin:arm64|darwin:aarch64) echo "darwin-arm64" ;;
+    darwin:x86_64|darwin:amd64) echo "darwin-x86_64" ;;
     *) echo "unsupported:${os}-${arch}" ;;
   esac
 }
