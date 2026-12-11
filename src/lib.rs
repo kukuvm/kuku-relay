@@ -5224,20 +5224,33 @@ mod tests {
 
     #[tokio::test]
     async fn single_port_tls_https_tunnel_self_hosted_and_contributed_quota_enforcement() {
+        const TEST_CA_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBnDCCAUOgAwIBAgIUdpOlLbBOFghRg56HASHGLEdp8bowCgYIKoZIzj0EAwIw\n\
+HDEaMBgGA1UEAwwRS3VLdSBUZXN0IFJvb3QgQ0EwHhcNMjYxMjExMTQ0NzE0WhcN\n\
+MzYxMjA4MTQ0NzE0WjAcMRowGAYDVQQDDBFLdUt1IFRlc3QgUm9vdCBDQTBZMBMG\n\
+ByqGSM49AgEGCCqGSM49AwEHA0IABEzfS06SSwn7qhOgJSeHha6FiHcLxw2T7qNj\n\
+oxrf6vKlZbYDAqflCaJm269Y06aSe9GpM8DcgUotEEK9ViswHL2jYzBhMA8GA1Ud\n\
+EwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBRsQsNJ8xYxdKU0\n\
+HVHcNO8jNRfZ9DAfBgNVHSMEGDAWgBRsQsNJ8xYxdKU0HVHcNO8jNRfZ9DAKBggq\n\
+hkjOPQQDAgNHADBEAiAwf5KZ3BuNgO6ySfKZibj0zYHo2eIlSVkTM7A9aP1uDQIg\n\
+VEoO1hHFrOQ/SC9BQSUtSLdWpigXsnyKmCvUz5AND00=\n\
+-----END CERTIFICATE-----\n";
         const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
-MIIBczCCARmgAwIBAgIJAIESN7kICFCHMAoGCCqGSM49BAMCMBQxEjAQBgNVBAMM\n\
-CWxvY2FsaG9zdDAeFw0yNjEyMTExMDMzMzdaFw0yNzEyMTExMDMzMzdaMBQxEjAQ\n\
-BgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABHRsP90p\n\
-28d3g9rRQzbkLNO32L0BH2a33isyb/OpX1EDu6hEyJGABfLVrINPRcCqHf9s3Bma\n\
-1hzJTpg3TP5W0O2jVDBSMBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATAPBgNV\n\
-HRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIChDATBgNVHSUEDDAKBggrBgEFBQcD\n\
-ATAKBggqhkjOPQQDAgNIADBFAiAXJpEcWX27oKZxmZIg4qOnXkuIso5zY5Tyltwf\n\
-U+dRqAIhALub9UzXBHCTY52iVrOgtGHm17z2w6QoAv9Crpkv69Zq\n\
+MIIBxDCCAWugAwIBAgIUWsNuNYWqM5RR9EpQ9lgjUbcVx9IwCgYIKoZIzj0EAwIw\n\
+HDEaMBgGA1UEAwwRS3VLdSBUZXN0IFJvb3QgQ0EwHhcNMjYxMjExMTQ0NzE1WhcN\n\
+MjgwMTEyMTQ0NzE1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIB\n\
+BggqhkjOPQMBBwNCAARJxB7NN2Ki2VeKQIKXQ8mvRxBixffRfl3aukUsDUlz4BDD\n\
+oj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdko4GSMIGPMAwGA1UdEwEB/wQC\n\
+MAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMB0GA1UdDgQW\n\
+BBSaqQX69jRzuK0PSxGCWeivUbiIQDAfBgNVHSMEGDAWgBRsQsNJ8xYxdKU0HVHc\n\
+NO8jNRfZ9DAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZIzj0EAwID\n\
+RwAwRAIgET5owZL7Bc2GAknxymqOIINWIgOZeLe+sUb5NXbNXAsCIF2eWcNR5H0a\n\
+GulfriNkTsNIEKSYa2pgsISL/MVbfBD5\n\
 -----END CERTIFICATE-----\n";
         const TEST_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg4i1rSmakhkmAEq9P\n\
-Plgd9oWrdpNb9JOUmghsPmW18b2hRANCAAR0bD/dKdvHd4Pa0UM25CzTt9i9AR9m\n\
-t94rMm/zqV9RA7uoRMiRgAXy1ayDT0XAqh3/bNwZmtYcyU6YN0z+VtDt\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgupIS2yO2yEmpEaIF\n\
+iCrhLYaq/pnwIsOHTDtcS+PAcgShRANCAARJxB7NN2Ki2VeKQIKXQ8mvRxBixffR\n\
+fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
 -----END PRIVATE KEY-----\n";
 
         // 1. Private Self-Hosted Mode with single-port TLS (`https://` + plain `ws://` on same port!)
@@ -5264,7 +5277,7 @@ t94rMm/zqV9RA7uoRMiRgAXy1ayDT0XAqh3/bNwZmtYcyU6YN0z+VtDt\n\
             .await;
         });
 
-        let root_cert = reqwest::Certificate::from_pem(TEST_CERT_PEM.as_bytes()).unwrap();
+        let root_cert = reqwest::Certificate::from_pem(TEST_CA_CERT_PEM.as_bytes()).unwrap();
         let https_client = reqwest::Client::builder()
             .add_root_certificate(root_cert)
             .no_proxy()
