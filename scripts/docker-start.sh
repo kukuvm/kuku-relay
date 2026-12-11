@@ -237,7 +237,7 @@ if [[ "$TARGET_MODE" == "contributed" ]]; then
 else
   ACCESS_KEY="${CLI_KEY:-${KUKU_RELAY_KEY:-${SELF_HOSTED_ACCESS_KEY:-$(generate_key)}}}"
   validate_access_key "$ACCESS_KEY"
-  if [[ "$FORCE_SELF_HOSTED" -eq 1 ]] && docker volume inspect "$STATE_VOLUME" >/dev/null 2>&1; then
+  if docker volume inspect "$STATE_VOLUME" >/dev/null 2>&1; then
     docker run --rm -v "${STATE_VOLUME}:/data" --entrypoint rm "$IMAGE_NAME" -f /data/contributed-state.json >/dev/null 2>&1 || true
   fi
   DOCKER_ARGS+=(

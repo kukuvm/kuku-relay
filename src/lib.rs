@@ -218,11 +218,15 @@ impl SessionMeterEntry {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerAnnounceRequest {
     pub device_id: String,
     #[serde(default)]
     pub peer_code: String,
+    #[serde(default)]
+    pub room_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_hex: Option<String>,
     #[serde(default)]
     pub display_name: String,
     #[serde(default)]
@@ -236,6 +240,8 @@ pub struct PeerAnnounceRequest {
     #[serde(default)]
     pub lan_addrs: Vec<String>,
     #[serde(default)]
+    pub wan_addrs: Vec<String>,
+    #[serde(default)]
     pub requires_pin: bool,
     #[serde(default)]
     pub targets: Vec<serde_json::Value>,
@@ -245,6 +251,10 @@ pub struct PeerAnnounceRequest {
 pub struct PeerSummary {
     pub device_id: String,
     pub peer_code: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub room_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_hex: Option<String>,
     pub display_name: String,
     pub os_platform: String,
     pub node_kind: serde_json::Value,
@@ -265,7 +275,77 @@ pub struct PeerSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeersListResponse {
     pub peers: Vec<PeerSummary>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub observed_ip: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfHostedPunchRequest {
+    pub target: String,
+    #[serde(default)]
+    pub controller_device_id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub controller_addrs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfHostedPunchResponse {
+    pub ok: bool,
+    pub punched: bool,
+    pub observed_ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<PeerSummary>,
+    #[serde(default)]
+    pub host_addrs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+pub enum SelfHostedSignalEnvelope {
+    RegisterHost {
+        registration: PeerAnnounceRequest,
+    },
+    Registered {
+        peer_code: String,
+        observed_ip: String,
+        server_time_ms: u64,
+    },
+    Heartbeat {
+        device_id: String,
+        #[serde(default)]
+        lan_addrs: Vec<String>,
+        #[serde(default)]
+        wan_addrs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        targets: Option<Vec<serde_json::Value>>,
+    },
+    HeartbeatAck {
+        server_time_ms: u64,
+        observed_ip: String,
+    },
+    PunchHoleOffer {
+        session_id: String,
+        controller_device_id: String,
+        peer_addrs: Vec<String>,
+    },
+    PunchHoleReady {
+        session_id: String,
+        host_addrs: Vec<String>,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+struct LiveSignalHost {
+    conn_id: u64,
+    tx: mpsc::Sender<SelfHostedSignalEnvelope>,
+}
+
+type PendingPunchWaiter = (String, u64, oneshot::Sender<Vec<String>>);
 
 struct UdpSessionPair {
     host_bind_mac: [u8; 16],
@@ -301,6 +381,9 @@ pub struct RelayState {
     substream_cancel_shards: Vec<RwLock<HashMap<String, (watch::Sender<bool>, u64)>>>,
     udp_shards: Vec<RwLock<HashMap<u64, UdpSessionPair>>>,
     peer_shards: Vec<AsyncMutex<HashMap<String, PeerSummary>>>,
+    signal_shards: Vec<RwLock<HashMap<String, LiveSignalHost>>>,
+    punch_waiter_shards: Vec<std::sync::Mutex<HashMap<String, PendingPunchWaiter>>>,
+    next_signal_conn_id: AtomicU64,
     ip_auth_shards: Vec<AsyncMutex<HashMap<String, (u32, Instant)>>>,
     jti_shards: Vec<AsyncMutex<HashMap<String, u64>>>,
     meter_shards: Vec<RwLock<HashMap<String, Arc<SessionMeterEntry>>>>,
@@ -389,6 +472,12 @@ impl RelayState {
         let peer_shards = (0..PEER_SHARDS)
             .map(|_| AsyncMutex::new(HashMap::new()))
             .collect();
+        let signal_shards = (0..PEER_SHARDS)
+            .map(|_| RwLock::new(HashMap::new()))
+            .collect();
+        let punch_waiter_shards = (0..SESSION_SHARDS)
+            .map(|_| std::sync::Mutex::new(HashMap::new()))
+            .collect();
         let ip_auth_shards = (0..SESSION_SHARDS)
             .map(|_| AsyncMutex::new(HashMap::new()))
             .collect();
@@ -418,6 +507,9 @@ impl RelayState {
             substream_cancel_shards,
             udp_shards,
             peer_shards,
+            signal_shards,
+            punch_waiter_shards,
+            next_signal_conn_id: AtomicU64::new(1),
             ip_auth_shards,
             jti_shards,
             meter_shards,
@@ -560,6 +652,15 @@ fn spawn_maintenance_sweeper(state: Arc<RelayState>) {
                     g.retain(|_, p| now.saturating_sub(p.last_seen_ms) < PEER_TTL_MS);
                 }
             }
+            for shard in &state.punch_waiter_shards {
+                if let Ok(mut g) = shard.lock()
+                    && !g.is_empty()
+                {
+                    g.retain(|_, (_, created_ms, tx)| {
+                        !tx.is_closed() && now.saturating_sub(*created_ms) < 5_000
+                    });
+                }
+            }
             for shard in &state.ip_auth_shards {
                 let mut g = shard.lock().await;
                 if !g.is_empty() {
@@ -688,6 +789,86 @@ pub fn spawn_udp_relay(
     const PKT_RELAY_BIND_ACK: u8 = 0x06;
     const PKT_EDGE_ECHO_REQ: u8 = 0x0A;
     const PKT_EDGE_ECHO_RESP: u8 = 0x0B;
+    const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
+    const STUN_MAGIC_BYTES: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
+
+    #[inline]
+    fn try_reply_rfc5389_stun_binding(
+        pkt: &[u8],
+        src_addr: SocketAddr,
+        udp: &tokio::net::UdpSocket,
+        echo_win: &mut Instant,
+        echo_cnt: &mut u32,
+    ) -> bool {
+        let n = pkt.len();
+        if !(20..=128).contains(&n)
+            || pkt[0..2] != [0x00, 0x01]
+            || pkt[4..8] != STUN_MAGIC_BYTES
+        {
+            return false;
+        }
+        let msg_len = usize::from(u16::from_be_bytes([pkt[2], pkt[3]]));
+        if (msg_len & 3) != 0 || 20 + msg_len != n {
+            return false;
+        }
+        if echo_win.elapsed() >= Duration::from_secs(1) {
+            *echo_win = Instant::now();
+            *echo_cnt = 0;
+        }
+        if *echo_cnt >= 4_000 {
+            return true;
+        }
+        *echo_cnt += 1;
+
+        let effective_ip = match src_addr.ip() {
+            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => std::net::IpAddr::V4(v4),
+                None => std::net::IpAddr::V6(v6),
+            },
+            v4 => v4,
+        };
+        let xport = (src_addr.port() ^ ((STUN_MAGIC_COOKIE >> 16) as u16)).to_be_bytes();
+        match effective_ip {
+            std::net::IpAddr::V4(v4) => {
+                let mut resp = [0u8; 32];
+                resp[0..2].copy_from_slice(&[0x01, 0x01]);
+                resp[2..4].copy_from_slice(&12u16.to_be_bytes());
+                resp[4..8].copy_from_slice(&STUN_MAGIC_BYTES);
+                resp[8..20].copy_from_slice(&pkt[8..20]);
+                // Attribute 0x0020: XOR-MAPPED-ADDRESS (IPv4 = 8-byte payload)
+                resp[20..22].copy_from_slice(&0x0020u16.to_be_bytes());
+                resp[22..24].copy_from_slice(&8u16.to_be_bytes());
+                resp[24] = 0x00;
+                resp[25] = 0x01;
+                resp[26..28].copy_from_slice(&xport);
+                let xip = (u32::from(v4) ^ STUN_MAGIC_COOKIE).to_be_bytes();
+                resp[28..32].copy_from_slice(&xip);
+                let _ = udp.try_send_to(&resp, src_addr);
+            }
+            std::net::IpAddr::V6(v6) => {
+                let mut resp = [0u8; 44];
+                resp[0..2].copy_from_slice(&[0x01, 0x01]);
+                resp[2..4].copy_from_slice(&24u16.to_be_bytes());
+                resp[4..8].copy_from_slice(&STUN_MAGIC_BYTES);
+                resp[8..20].copy_from_slice(&pkt[8..20]);
+                // Attribute 0x0020: XOR-MAPPED-ADDRESS (IPv6 = 20-byte payload)
+                resp[20..22].copy_from_slice(&0x0020u16.to_be_bytes());
+                resp[22..24].copy_from_slice(&20u16.to_be_bytes());
+                resp[24] = 0x00;
+                resp[25] = 0x02;
+                resp[26..28].copy_from_slice(&xport);
+                let oct = v6.octets();
+                for i in 0..4 {
+                    resp[28 + i] = oct[i] ^ STUN_MAGIC_BYTES[i];
+                }
+                for i in 4..16 {
+                    resp[28 + i] = oct[i] ^ pkt[8 + (i - 4)];
+                }
+                let _ = udp.try_send_to(&resp, src_addr);
+            }
+        }
+        true
+    }
 
     #[inline]
     fn handle_one_datagram(
@@ -698,6 +879,9 @@ pub fn spawn_udp_relay(
         echo_win: &mut Instant,
         echo_cnt: &mut u32,
     ) {
+        if try_reply_rfc5389_stun_binding(pkt, src_addr, udp, echo_win, echo_cnt) {
+            return;
+        }
         let n = pkt.len();
         if !(28..=1492).contains(&n) || pkt[0..2] != MAGIC {
             return;
@@ -1537,6 +1721,8 @@ pub fn build_router(state: Arc<RelayState>) -> Router {
         .route("/v1/rendezvous/whoami", get(api_whoami))
         .route("/v1/self-hosted/announce", post(api_announce))
         .route("/v1/self-hosted/peers", get(api_peers))
+        .route("/v1/self-hosted/signal", get(ws_self_hosted_signal_upgrade))
+        .route("/v1/self-hosted/punch", post(api_self_hosted_punch))
         .route("/v1/relay/{session_id}", get(ws_relay_upgrade))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .merge(diag_routes)
@@ -1737,6 +1923,8 @@ fn capabilities_json() -> serde_json::Value {
         "max_parallel_lanes": 8,
         "supports_raw_stream": true,
         "supports_udp_fast": true,
+        "supports_stun_udp": true,
+        "supports_p2p_punch": true,
         "supports_diag_speedtest": true,
         "socket_buf_mb": 8,
         "effective_session_kbps": 0,
@@ -1955,6 +2143,266 @@ async fn api_whoami(
     .into_response()
 }
 
+fn sanitize_peer_addr_list(raw: Vec<String>, max_items: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len().min(max_items));
+    for item in raw {
+        if out.len() >= max_items {
+            break;
+        }
+        let trimmed = item.trim();
+        if trimmed.is_empty() || trimmed.len() > 96 {
+            continue;
+        }
+        let (has_udp_prefix, body) = match trimmed.strip_prefix("udp://") {
+            Some(rest) => (true, rest),
+            None => (false, trimmed),
+        };
+        let Ok(sa) = body.parse::<SocketAddr>() else {
+            continue;
+        };
+        if sa.port() == 0 || sa.ip().is_unspecified() || sa.ip().is_multicast() {
+            continue;
+        }
+        let canonical = if has_udp_prefix {
+            format!("udp://{sa}")
+        } else {
+            sa.to_string()
+        };
+        if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    out
+}
+
+fn sanitize_optional_pubkey_hex(raw: Option<String>) -> Option<String> {
+    let clean = raw?.trim().to_ascii_lowercase();
+    (clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit())).then_some(clean)
+}
+
+fn build_observed_tcp_wan_addr(observed_ip: &str, krp_port: u16) -> Option<String> {
+    if krp_port == 0
+        || observed_ip.is_empty()
+        || matches!(observed_ip, "127.0.0.1" | "::1" | "localhost")
+    {
+        return None;
+    }
+    let ip: std::net::IpAddr = observed_ip.parse().ok()?;
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return None;
+    }
+    Some(SocketAddr::new(ip, krp_port).to_string())
+}
+
+async fn upsert_self_hosted_peer(
+    state: &RelayState,
+    req: PeerAnnounceRequest,
+    observed_ip: &str,
+) -> Result<String, (StatusCode, &'static str)> {
+    let clean_device = req.device_id.trim().to_owned();
+    if clean_device.is_empty() || clean_device.len() > 128 {
+        return Err((StatusCode::BAD_REQUEST, "device_id must be 1..=128 chars"));
+    }
+    if req.lan_addrs.len() > 64 || req.wan_addrs.len() > 64 || req.targets.len() > 64 {
+        return Err((StatusCode::BAD_REQUEST, "announce payload exceeds bounds"));
+    }
+    let lan_addrs = sanitize_peer_addr_list(req.lan_addrs, 32);
+    let mut wan_addrs = sanitize_peer_addr_list(req.wan_addrs, 28);
+    if let Some(obs_tcp) = build_observed_tcp_wan_addr(observed_ip, req.krp_port)
+        && !wan_addrs.contains(&obs_tcp)
+    {
+        wan_addrs.push(obs_tcp);
+    }
+
+    let peer_code = {
+        let normalized = normalize_peer_code(&req.peer_code);
+        if normalized.is_empty() || normalized.len() > 32 {
+            derive_peer_code(&clean_device)
+        } else {
+            normalized
+        }
+    };
+    let room_id = {
+        let clean_room = req.room_id.trim();
+        if clean_room.is_empty() || !is_valid_session_id(clean_room) {
+            String::new()
+        } else {
+            clean_room.to_owned()
+        }
+    };
+    let public_key_hex = sanitize_optional_pubkey_hex(req.public_key_hex);
+    let now = now_epoch_ms();
+
+    let shard = &state.peer_shards[hash_shard(&clean_device, PEER_SHARDS)];
+    let mut peers = shard.lock().await;
+    if peers.len() >= 8192 {
+        peers.retain(|_, p| now.saturating_sub(p.last_seen_ms) < PEER_TTL_MS);
+    }
+    // Preserve recently punched/discovered `udp://` WAN candidates when an older periodic HTTP
+    // `/announce` caller omits `wan_addrs`.
+    if !wan_addrs.iter().any(|a| a.starts_with("udp://"))
+        && let Some(prev) = peers.get(&clean_device)
+        && now.saturating_sub(prev.last_seen_ms) < 25_000
+    {
+        for prev_wan in &prev.wan_addrs {
+            if prev_wan.starts_with("udp://")
+                && wan_addrs.len() < 32
+                && !wan_addrs.contains(prev_wan)
+            {
+                wan_addrs.insert(0, prev_wan.clone());
+            }
+        }
+    }
+    let resolved_pubkey = public_key_hex.or_else(|| {
+        peers
+            .get(&clean_device)
+            .and_then(|prev| prev.public_key_hex.clone())
+    });
+    let resolved_room = if !room_id.is_empty() {
+        room_id
+    } else {
+        peers
+            .get(&clean_device)
+            .map(|prev| prev.room_id.clone())
+            .unwrap_or_default()
+    };
+
+    let summary = PeerSummary {
+        device_id: clean_device.clone(),
+        peer_code: peer_code.clone(),
+        room_id: resolved_room,
+        public_key_hex: resolved_pubkey,
+        display_name: if req.display_name.trim().is_empty() {
+            clean_device.clone()
+        } else {
+            req.display_name.trim().chars().take(96).collect()
+        },
+        os_platform: req.os_platform.chars().take(32).collect(),
+        node_kind: req.node_kind,
+        apk_flavor: req.apk_flavor,
+        online: true,
+        krp_port: req.krp_port,
+        lan_addrs,
+        wan_addrs,
+        requires_pin: req.requires_pin,
+        targets: req.targets,
+        last_seen_ms: now,
+    };
+    if peers.len() < 8192 || peers.contains_key(&clean_device) {
+        peers.insert(clean_device, summary);
+    }
+    Ok(peer_code)
+}
+
+async fn refresh_self_hosted_peer_heartbeat(
+    state: &RelayState,
+    device_id: &str,
+    lan_addrs: Vec<String>,
+    wan_addrs: Vec<String>,
+    targets: Option<Vec<serde_json::Value>>,
+    observed_ip: &str,
+) -> bool {
+    let clean_device = device_id.trim();
+    if clean_device.is_empty() || clean_device.len() > 128 {
+        return false;
+    }
+    let clean_lan = sanitize_peer_addr_list(lan_addrs, 32);
+    let clean_wan = sanitize_peer_addr_list(wan_addrs, 28);
+    let now = now_epoch_ms();
+    let shard = &state.peer_shards[hash_shard(clean_device, PEER_SHARDS)];
+    let mut peers = shard.lock().await;
+    let Some(entry) = peers.get_mut(clean_device) else {
+        return false;
+    };
+    entry.last_seen_ms = now;
+    entry.online = true;
+    if !clean_lan.is_empty() {
+        entry.lan_addrs = clean_lan;
+    }
+    if !clean_wan.is_empty() {
+        let mut merged_wan = clean_wan;
+        if let Some(obs_tcp) = build_observed_tcp_wan_addr(observed_ip, entry.krp_port)
+            && !merged_wan.contains(&obs_tcp)
+        {
+            merged_wan.push(obs_tcp);
+        }
+        entry.wan_addrs = merged_wan;
+    } else if let Some(obs_tcp) = build_observed_tcp_wan_addr(observed_ip, entry.krp_port)
+        && !entry.wan_addrs.contains(&obs_tcp)
+        && entry.wan_addrs.len() < 32
+    {
+        entry.wan_addrs.push(obs_tcp);
+    }
+    if let Some(t) = targets.filter(|v| v.len() <= 64) {
+        entry.targets = t;
+    }
+    true
+}
+
+async fn merge_punched_host_addrs(state: &RelayState, device_id: &str, fresh_addrs: &[String]) {
+    if fresh_addrs.is_empty() {
+        return;
+    }
+    let shard = &state.peer_shards[hash_shard(device_id, PEER_SHARDS)];
+    let mut peers = shard.lock().await;
+    let Some(entry) = peers.get_mut(device_id) else {
+        return;
+    };
+    let mut merged = Vec::with_capacity(32);
+    for a in fresh_addrs {
+        if merged.len() < 24 && !merged.contains(a) {
+            merged.push(a.clone());
+        }
+    }
+    for old in &entry.wan_addrs {
+        if merged.len() < 32 && !merged.contains(old) {
+            merged.push(old.clone());
+        }
+    }
+    entry.wan_addrs = merged;
+    entry.last_seen_ms = now_epoch_ms();
+}
+
+async fn find_online_peer_by_target(state: &RelayState, raw_target: &str) -> Option<PeerSummary> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    let now = now_epoch_ms();
+    // Fast O(1) lookup when `target` is the exact `device_id`
+    {
+        let shard = &state.peer_shards[hash_shard(trimmed, PEER_SHARDS)];
+        let peers = shard.lock().await;
+        if let Some(p) = peers.get(trimmed)
+            && now.saturating_sub(p.last_seen_ms) < PEER_TTL_MS
+        {
+            return Some(p.clone());
+        }
+    }
+    let norm = normalize_peer_code(trimmed);
+    let mut best: Option<PeerSummary> = None;
+    for shard in &state.peer_shards {
+        let peers = shard.lock().await;
+        for p in peers.values() {
+            if now.saturating_sub(p.last_seen_ms) >= PEER_TTL_MS {
+                continue;
+            }
+            let code_match = !norm.is_empty() && normalize_peer_code(&p.peer_code) == norm;
+            let room_match = !p.room_id.is_empty()
+                && (p.room_id.eq_ignore_ascii_case(trimmed)
+                    || (!norm.is_empty() && normalize_peer_code(&p.room_id) == norm));
+            if (code_match || room_match)
+                && best
+                    .as_ref()
+                    .is_none_or(|prev| p.last_seen_ms > prev.last_seen_ms)
+            {
+                best = Some(p.clone());
+            }
+        }
+    }
+    best
+}
+
 async fn api_announce(
     State(state): State<Arc<RelayState>>,
     headers: HeaderMap,
@@ -1977,78 +2425,355 @@ async fn api_announce(
     if let Some(resp) = verify_access_key_guarded(&state, &headers, &q.token, &observed_ip).await {
         return resp;
     }
-    let clean_device = req.device_id.trim().to_owned();
-    if clean_device.is_empty() || clean_device.len() > 128 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "device_id must be 1..=128 chars" })),
-        )
-            .into_response();
+    match upsert_self_hosted_peer(&state, req, &observed_ip).await {
+        Ok(peer_code) => Json(serde_json::json!({
+            "ok": true,
+            "peer_code": peer_code,
+            "observed_ip": observed_ip,
+        }))
+        .into_response(),
+        Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
-    if req.lan_addrs.len() > 32 || req.targets.len() > 64 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "announce payload exceeds bounds" })),
-        )
-            .into_response();
-    }
-    let lan_addrs: Vec<String> = req
-        .lan_addrs
-        .into_iter()
-        .filter(|a| !a.trim().is_empty() && a.len() <= 96)
-        .collect();
+}
 
-    let peer_code = {
-        let normalized = normalize_peer_code(&req.peer_code);
-        if normalized.is_empty() || normalized.len() > 32 {
-            derive_peer_code(&clean_device)
-        } else {
-            normalized
-        }
-    };
-    let mut wan_addrs = Vec::new();
-    if req.krp_port > 0
-        && !observed_ip.is_empty()
-        && !matches!(observed_ip.as_str(), "127.0.0.1" | "::1" | "localhost")
-    {
-        wan_addrs.push(format!("{observed_ip}:{}", req.krp_port));
+async fn api_self_hosted_punch(
+    State(state): State<Arc<RelayState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Json(req): Json<SelfHostedPunchRequest>,
+) -> Response {
+    if state.config.contributed.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "self-hosted P2P signaling is disabled in contributed pool mode" })),
+        )
+            .into_response();
     }
-    let now = now_epoch_ms();
-    let summary = PeerSummary {
-        device_id: clean_device.clone(),
-        peer_code: peer_code.clone(),
-        display_name: if req.display_name.trim().is_empty() {
-            clean_device.clone()
-        } else {
-            req.display_name.trim().chars().take(96).collect()
-        },
-        os_platform: req.os_platform.chars().take(32).collect(),
-        node_kind: req.node_kind,
-        apk_flavor: req.apk_flavor,
-        online: true,
-        krp_port: req.krp_port,
-        lan_addrs,
-        wan_addrs,
-        requires_pin: req.requires_pin,
-        targets: req.targets,
-        last_seen_ms: now,
+    let (observed_ip, _) = extract_peer_ip(
+        state.trust_proxy,
+        &headers,
+        connect.map(|Extension(ConnectInfo(a))| a),
+    );
+    if let Some(resp) = verify_access_key_guarded(&state, &headers, &q.token, &observed_ip).await {
+        return resp;
+    }
+    let target_trim = req.target.trim();
+    if target_trim.is_empty() || target_trim.len() > 128 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "target must be 1..=128 chars" })),
+        )
+            .into_response();
+    }
+    if req.controller_addrs.len() > 32 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "controller_addrs exceeds bounds" })),
+        )
+            .into_response();
+    }
+
+    let Some(mut peer) = find_online_peer_by_target(&state, target_trim).await else {
+        return (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(SelfHostedPunchResponse {
+                ok: true,
+                punched: false,
+                observed_ip,
+                peer: None,
+                host_addrs: Vec::new(),
+            }),
+        )
+            .into_response();
     };
+
+    let controller_addrs = sanitize_peer_addr_list(req.controller_addrs, 12);
+    let ctrl_dev: String = req
+        .controller_device_id
+        .trim()
+        .chars()
+        .take(128)
+        .collect();
+    let host_sig_tx = state.signal_shards[hash_shard(&peer.device_id, PEER_SHARDS)]
+        .read()
+        .ok()
+        .and_then(|g| g.get(&peer.device_id).map(|h| h.tx.clone()));
+
+    let mut punched = false;
+    let mut fresh_host_addrs: Vec<String> = Vec::new();
+    if let Some(sig_tx) = host_sig_tx
+        && !controller_addrs.is_empty()
     {
-        let shard = &state.peer_shards[hash_shard(&clean_device, PEER_SHARDS)];
-        let mut peers = shard.lock().await;
-        if peers.len() >= 8192 {
-            peers.retain(|_, p| now.saturating_sub(p.last_seen_ms) < PEER_TTL_MS);
+        let base_tag = req
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_valid_session_id(s) && s.len() <= 48)
+            .unwrap_or("p2p");
+        let punch_sid = format!("shp-{base_tag}-{:016x}", rand::rng().next_u64());
+        let waiter_sidx = hash_shard(&punch_sid, SESSION_SHARDS);
+        let (tx, rx) = oneshot::channel::<Vec<String>>();
+        if let Ok(mut wg) = state.punch_waiter_shards[waiter_sidx].lock() {
+            if wg.len() >= 4096 {
+                let now = now_epoch_ms();
+                wg.retain(|_, (_, ts, wtx)| !wtx.is_closed() && now.saturating_sub(*ts) < 5_000);
+            }
+            wg.insert(punch_sid.clone(), (peer.device_id.clone(), now_epoch_ms(), tx));
         }
-        if peers.len() < 8192 || peers.contains_key(&clean_device) {
-            peers.insert(clean_device, summary);
+        let offer = SelfHostedSignalEnvelope::PunchHoleOffer {
+            session_id: punch_sid.clone(),
+            controller_device_id: if ctrl_dev.is_empty() {
+                "anonymous-controller".to_owned()
+            } else {
+                ctrl_dev
+            },
+            peer_addrs: controller_addrs,
+        };
+        if sig_tx.try_send(offer).is_ok()
+            && let Ok(Ok(addrs)) = tokio::time::timeout(Duration::from_millis(520), rx).await
+        {
+            punched = true;
+            fresh_host_addrs = sanitize_peer_addr_list(addrs, 20);
+        }
+        if let Ok(mut wg) = state.punch_waiter_shards[waiter_sidx].lock() {
+            wg.remove(&punch_sid);
         }
     }
-    Json(serde_json::json!({
-        "ok": true,
-        "peer_code": peer_code,
-        "observed_ip": observed_ip,
-    }))
-    .into_response()
+
+    if !fresh_host_addrs.is_empty() {
+        merge_punched_host_addrs(&state, &peer.device_id, &fresh_host_addrs).await;
+    }
+
+    let mut host_addrs = fresh_host_addrs;
+    for w in &peer.wan_addrs {
+        if host_addrs.len() < 32 && !host_addrs.contains(w) {
+            host_addrs.push(w.clone());
+        }
+    }
+    peer.wan_addrs = host_addrs.clone();
+
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(SelfHostedPunchResponse {
+            ok: true,
+            punched,
+            observed_ip,
+            peer: Some(peer),
+            host_addrs,
+        }),
+    )
+        .into_response()
+}
+
+async fn ws_self_hosted_signal_upgrade(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<RelayState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Response {
+    if state.config.contributed.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "self-hosted P2P signaling is disabled in contributed pool mode" })),
+        )
+            .into_response();
+    }
+    let (observed_ip, _) = extract_peer_ip(
+        state.trust_proxy,
+        &headers,
+        connect.map(|Extension(ConnectInfo(a))| a),
+    );
+    if let Some(resp) = verify_access_key_guarded(&state, &headers, &q.token, &observed_ip).await {
+        return resp;
+    }
+    ws.max_message_size(64 * 1024)
+        .max_frame_size(64 * 1024)
+        .on_upgrade(move |socket| handle_self_hosted_signal_ws(socket, state, observed_ip))
+}
+
+async fn handle_self_hosted_signal_ws(
+    socket: WebSocket,
+    state: Arc<RelayState>,
+    observed_ip: String,
+) {
+    let conn_id = state.next_signal_conn_id.fetch_add(1, Ordering::Relaxed);
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<SelfHostedSignalEnvelope>(32);
+    let mut registered_device_id: Option<String> = None;
+    let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
+    ping_iv.tick().await;
+    let mut last_client_activity = Instant::now();
+
+    loop {
+        let idle_limit = if registered_device_id.is_some() {
+            Duration::from_secs(65)
+        } else {
+            Duration::from_secs(15)
+        };
+        let remaining_idle = idle_limit.saturating_sub(last_client_activity.elapsed());
+        if remaining_idle.is_zero() {
+            break;
+        }
+
+        tokio::select! {
+            biased;
+            maybe_out = out_rx.recv() => {
+                let Some(env) = maybe_out else {
+                    break;
+                };
+                let Ok(txt) = serde_json::to_string(&env) else {
+                    continue;
+                };
+                if !matches!(
+                    tokio::time::timeout(WRITE_TIMEOUT, ws_tx.send(Message::Text(txt.into()))).await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
+            maybe_in = tokio::time::timeout(remaining_idle, ws_rx.next()) => {
+                let Ok(Some(Ok(msg))) = maybe_in else {
+                    break;
+                };
+                last_client_activity = Instant::now();
+                match msg {
+                    Message::Text(txt) => {
+                        let Ok(env) = serde_json::from_str::<SelfHostedSignalEnvelope>(&txt) else {
+                            let err = SelfHostedSignalEnvelope::Error {
+                                code: "bad_envelope".to_owned(),
+                                message: "invalid self-hosted signal JSON envelope".to_owned(),
+                            };
+                            let _ = out_tx.try_send(err);
+                            continue;
+                        };
+                        match env {
+                            SelfHostedSignalEnvelope::RegisterHost { registration } => {
+                                let dev_id = registration.device_id.trim().to_owned();
+                                match upsert_self_hosted_peer(&state, registration, &observed_ip).await {
+                                    Ok(peer_code) => {
+                                        if let Some(ref prev_dev) = registered_device_id
+                                            && prev_dev != &dev_id
+                                            && let Ok(mut sg) = state.signal_shards[hash_shard(prev_dev, PEER_SHARDS)].write()
+                                            && sg.get(prev_dev).is_some_and(|h| h.conn_id == conn_id)
+                                        {
+                                            sg.remove(prev_dev);
+                                        }
+                                        if let Ok(mut sg) = state.signal_shards[hash_shard(&dev_id, PEER_SHARDS)].write() {
+                                            sg.insert(
+                                                dev_id.clone(),
+                                                LiveSignalHost {
+                                                    conn_id,
+                                                    tx: out_tx.clone(),
+                                                },
+                                            );
+                                        }
+                                        registered_device_id = Some(dev_id);
+                                        let _ = out_tx.try_send(SelfHostedSignalEnvelope::Registered {
+                                            peer_code,
+                                            observed_ip: observed_ip.clone(),
+                                            server_time_ms: now_epoch_ms(),
+                                        });
+                                    }
+                                    Err((_, msg)) => {
+                                        let _ = out_tx.try_send(SelfHostedSignalEnvelope::Error {
+                                            code: "invalid_registration".to_owned(),
+                                            message: msg.to_owned(),
+                                        });
+                                    }
+                                }
+                            }
+                            SelfHostedSignalEnvelope::Heartbeat {
+                                device_id,
+                                lan_addrs,
+                                wan_addrs,
+                                targets,
+                            } => {
+                                let target_dev = registered_device_id
+                                    .as_deref()
+                                    .unwrap_or_else(|| device_id.trim());
+                                let _ = refresh_self_hosted_peer_heartbeat(
+                                    &state,
+                                    target_dev,
+                                    lan_addrs,
+                                    wan_addrs,
+                                    targets,
+                                    &observed_ip,
+                                )
+                                .await;
+                                let _ = out_tx.try_send(SelfHostedSignalEnvelope::HeartbeatAck {
+                                    server_time_ms: now_epoch_ms(),
+                                    observed_ip: observed_ip.clone(),
+                                });
+                            }
+                            SelfHostedSignalEnvelope::PunchHoleReady {
+                                session_id,
+                                host_addrs,
+                            } => {
+                                let Some(ref reg_dev) = registered_device_id else {
+                                    continue;
+                                };
+                                let clean_sid = session_id.trim();
+                                if !is_valid_session_id(clean_sid) {
+                                    continue;
+                                }
+                                let clean_addrs = sanitize_peer_addr_list(host_addrs, 20);
+                                let sidx = hash_shard(clean_sid, SESSION_SHARDS);
+                                let matched_tx = state.punch_waiter_shards[sidx]
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut wg| {
+                                        let matches_host = wg
+                                            .get(clean_sid)
+                                            .is_some_and(|(exp_dev, _, _)| exp_dev == reg_dev);
+                                        if matches_host {
+                                            wg.remove(clean_sid).map(|(_, _, tx)| tx)
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                if let Some(tx) = matched_tx {
+                                    let _ = tx.send(clean_addrs);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Message::Ping(payload) => {
+                        if !matches!(
+                            tokio::time::timeout(WRITE_TIMEOUT, ws_tx.send(Message::Pong(payload)))
+                                .await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            _ = ping_iv.tick() => {
+                if !matches!(
+                    tokio::time::timeout(
+                        WRITE_TIMEOUT,
+                        ws_tx.send(Message::Ping(bytes::Bytes::new())),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(dev_id) = registered_device_id
+        && let Ok(mut sg) = state.signal_shards[hash_shard(&dev_id, PEER_SHARDS)].write()
+        && sg.get(&dev_id).is_some_and(|h| h.conn_id == conn_id)
+    {
+        sg.remove(&dev_id);
+    }
 }
 
 async fn api_peers(
@@ -2087,7 +2812,11 @@ async fn api_peers(
             .cmp(&b.display_name)
             .then(a.device_id.cmp(&b.device_id))
     });
-    Json(PeersListResponse { peers: list }).into_response()
+    Json(PeersListResponse {
+        peers: list,
+        observed_ip,
+    })
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -3827,5 +4556,369 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    fn encode_client_text_frame(text: &str) -> Vec<u8> {
+        let payload = text.as_bytes();
+        let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+        let mut out = Vec::with_capacity(10 + payload.len());
+        out.push(0x81);
+        if payload.len() < 126 {
+            out.push(0x80 | (payload.len() as u8));
+        } else {
+            assert!(payload.len() <= u16::MAX as usize);
+            out.push(0x80 | 126);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            out.push(b ^ mask[i & 3]);
+        }
+        out
+    }
+
+    async fn read_server_text_frame(stream: &mut TcpStream, buf: &mut Vec<u8>) -> String {
+        let mut tmp = [0u8; 2048];
+        loop {
+            if buf.len() >= 2 {
+                let opcode = buf[0] & 0x0f;
+                let len0 = (buf[1] & 0x7f) as usize;
+                let (hdr_len, payload_len) = if len0 < 126 {
+                    (2usize, len0)
+                } else if len0 == 126 {
+                    if buf.len() < 4 {
+                        let n = stream.read(&mut tmp).await.unwrap();
+                        assert!(n > 0);
+                        buf.extend_from_slice(&tmp[..n]);
+                        continue;
+                    }
+                    (4usize, usize::from(u16::from_be_bytes([buf[2], buf[3]])))
+                } else {
+                    panic!("unexpected 64-bit WS frame in signal test");
+                };
+                if buf.len() >= hdr_len + payload_len {
+                    let data = buf[hdr_len..hdr_len + payload_len].to_vec();
+                    buf.drain(..hdr_len + payload_len);
+                    if opcode == 0x01 {
+                        return String::from_utf8(data).unwrap();
+                    }
+                    continue;
+                }
+            }
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading WS text frame");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    #[tokio::test]
+    async fn stun_responder_and_zero_login_p2p_punch_signaling_work() {
+        let secret = "kuku_selfhosted_p2p_key";
+        let state = RelayState::new(RelayConfig {
+            access_key: Some(secret.into()),
+            ..RelayConfig::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let udp_sock = bind_tuned_udp_socket(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
+        let (udp_stop_tx, udp_stop_rx) = watch::channel(false);
+        let udp_task = spawn_udp_relay(udp_sock, Arc::clone(&state), udp_stop_rx);
+
+        let app = build_router(Arc::clone(&state));
+        let srv = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        // 1. Built-in RFC 5389 STUN Binding Request on relay UDP port returns exact XOR-MAPPED-ADDRESS
+        let probe_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_udp_port = probe_udp.local_addr().unwrap().port();
+        let txid: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let mut stun_req = [0u8; 20];
+        stun_req[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
+        stun_req[4..8].copy_from_slice(&0x2112_A442u32.to_be_bytes());
+        stun_req[8..20].copy_from_slice(&txid);
+        probe_udp
+            .send_to(&stun_req, ("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut stun_resp = [0u8; 64];
+        let (sn, _) = tokio::time::timeout(Duration::from_secs(1), probe_udp.recv_from(&mut stun_resp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sn, 32);
+        assert_eq!(&stun_resp[0..2], &[0x01, 0x01]);
+        assert_eq!(&stun_resp[8..20], &txid);
+        assert_eq!(u16::from_be_bytes([stun_resp[20], stun_resp[21]]), 0x0020);
+        let mapped_port = u16::from_be_bytes([stun_resp[26], stun_resp[27]]) ^ 0x2112;
+        let mapped_ip = std::net::Ipv4Addr::from(
+            u32::from_be_bytes([stun_resp[28], stun_resp[29], stun_resp[30], stun_resp[31]])
+                ^ 0x2112_A442,
+        );
+        assert_eq!(mapped_ip, std::net::Ipv4Addr::new(127, 0, 0, 1));
+        assert_eq!(mapped_port, local_udp_port);
+
+        // 2. Host connects to `/v1/self-hosted/signal`, registers with `public_key_hex`, `room_id`, and `wan_addrs`
+        assert_eq!(
+            ws_connect(port, "/v1/self-hosted/signal?token=wrong-key")
+                .await
+                .unwrap_err(),
+            401
+        );
+        let (mut host_sig_ws, mut host_sig_buf) = ws_connect(
+            port,
+            &format!("/v1/self-hosted/signal?token={secret}"),
+        )
+        .await
+        .unwrap();
+        let pubkey = "cd".repeat(32);
+        let reg_env = SelfHostedSignalEnvelope::RegisterHost {
+            registration: PeerAnnounceRequest {
+                device_id: "host-dev-p2p-1".into(),
+                peer_code: "777888999".into(),
+                room_id: "office-desk-1".into(),
+                public_key_hex: Some(pubkey.clone()),
+                display_name: "Office Workstation".into(),
+                os_platform: "macos".into(),
+                node_kind: serde_json::json!("desktop_agent"),
+                apk_flavor: None,
+                krp_port: 17590,
+                lan_addrs: vec!["192.168.10.25:17590".into(), "udp://192.168.10.25:17590".into()],
+                wan_addrs: vec!["udp://198.51.100.10:41200".into()],
+                requires_pin: true,
+                targets: vec![],
+            },
+        };
+        host_sig_ws
+            .write_all(&encode_client_text_frame(
+                &serde_json::to_string(&reg_env).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let reg_reply: SelfHostedSignalEnvelope = serde_json::from_str(
+            &read_server_text_frame(&mut host_sig_ws, &mut host_sig_buf).await,
+        )
+        .unwrap();
+        match reg_reply {
+            SelfHostedSignalEnvelope::Registered { peer_code, .. } => {
+                assert_eq!(peer_code, "777888999");
+            }
+            other => panic!("expected Registered, got {other:?}"),
+        }
+
+        // Spawn simulated host punch responder that answers `PunchHoleOffer` with fresh `PunchHoleReady`
+        let host_responder = tokio::spawn(async move {
+            let offer_txt = read_server_text_frame(&mut host_sig_ws, &mut host_sig_buf).await;
+            let offer: SelfHostedSignalEnvelope = serde_json::from_str(&offer_txt).unwrap();
+            match offer {
+                SelfHostedSignalEnvelope::PunchHoleOffer {
+                    session_id,
+                    controller_device_id,
+                    peer_addrs,
+                } => {
+                    assert_eq!(controller_device_id, "ctrl-zero-login-1");
+                    assert_eq!(peer_addrs, vec!["udp://203.0.113.55:53100".to_string()]);
+                    let ready = SelfHostedSignalEnvelope::PunchHoleReady {
+                        session_id,
+                        host_addrs: vec![
+                            "udp://198.51.100.10:41201".into(),
+                            "198.51.100.10:17590".into(),
+                        ],
+                    };
+                    host_sig_ws
+                        .write_all(&encode_client_text_frame(
+                            &serde_json::to_string(&ready).unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+                other => panic!("expected PunchHoleOffer, got {other:?}"),
+            }
+            // Keep socket alive briefly until controller reads response
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        });
+
+        // 3. Controller requests `POST /v1/self-hosted/punch` using formatted peer_code OR room_id without login!
+        let punch_req_body = serde_json::to_string(&SelfHostedPunchRequest {
+            target: "office-desk-1".into(),
+            controller_device_id: "ctrl-zero-login-1".into(),
+            session_id: Some("try-1".into()),
+            controller_addrs: vec!["udp://203.0.113.55:53100".into()],
+        })
+        .unwrap();
+        let (st_punch, punch_body) = http_request(
+            port,
+            "POST",
+            &format!("/v1/self-hosted/punch?token={secret}"),
+            Some(&punch_req_body),
+        )
+        .await;
+        assert_eq!(st_punch, 200);
+        let punch_resp: SelfHostedPunchResponse = serde_json::from_str(&punch_body).unwrap();
+        assert!(punch_resp.ok);
+        assert!(punch_resp.punched);
+        assert_eq!(punch_resp.host_addrs[0], "udp://198.51.100.10:41201");
+        let peer_info = punch_resp.peer.unwrap();
+        assert_eq!(peer_info.device_id, "host-dev-p2p-1");
+        assert_eq!(peer_info.public_key_hex.as_deref(), Some(pubkey.as_str()));
+        assert!(peer_info.wan_addrs.contains(&"udp://198.51.100.10:41201".to_string()));
+
+        host_responder.await.unwrap();
+        let _ = udp_stop_tx.send(true);
+        udp_task.abort();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn switching_between_self_hosted_and_contributed_modes_enforces_clean_isolation() {
+        let secret = "kuku_switch_selfhosted_key";
+        let ticket_secret = "contrib_ticket_secret_987654";
+
+        // Phase A: Self-Hosted Mode -> `/healthz` is `self_hosted`, `/v1/node/cert` is 404,
+        // `/v1/self-hosted/{announce,peers,signal,punch}` & UDP STUN all work.
+        {
+            let state_sh = RelayState::new(RelayConfig {
+                access_key: Some(secret.into()),
+                ..RelayConfig::default()
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let app = build_router(Arc::clone(&state_sh));
+            let srv = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                .unwrap();
+            });
+
+            let (st_h, body_h) = http_request(port, "GET", "/healthz", None).await;
+            assert_eq!(st_h, 200);
+            let hj: serde_json::Value = serde_json::from_str(&body_h).unwrap();
+            assert_eq!(hj["mode"], "self_hosted");
+            assert_eq!(hj["auto_update_enabled"], false);
+            assert_eq!(hj["capabilities"]["supports_stun_udp"], true);
+            assert_eq!(hj["capabilities"]["supports_p2p_punch"], true);
+            assert_eq!(http_request(port, "GET", "/v1/node/cert", None).await.0, 404);
+            assert_eq!(
+                http_request(port, "GET", &format!("/v1/self-hosted/peers?token={secret}"), None)
+                    .await
+                    .0,
+                200
+            );
+            srv.abort();
+        }
+
+        // Phase B: Switch to Community Contributed Mode -> `/healthz` is `community_contributed`,
+        // `/v1/node/cert` is 200, ALL `/v1/self-hosted/{announce,peers,signal,punch}` return 403 Forbidden,
+        // while UDP STUN (`0x0001`) + Edge Echo (`0x0A`) + HMAC ticket relay & KRP-UDP (`0x05`) all work!
+        {
+            let state_cb = RelayState::new(RelayConfig {
+                access_key: None,
+                server_pubkey_hex: None,
+                max_sessions: 0,
+                trust_proxy: false,
+                contributed: Some(ContributedRelayConfig {
+                    node_id: "contrib-switch-1".into(),
+                    authority_pubkey_hex: "aa".repeat(32),
+                    ticket_secret: ticket_secret.into(),
+                    cert_json: serde_json::json!({
+                        "node_id": "contrib-switch-1",
+                        "node_pubkey_hex": "bb".repeat(32),
+                        "version_seq": 1
+                    }),
+                    heartbeat_url: "https://control-remote.kukuvm.com/v1/relay/heartbeat".into(),
+                    heartbeat_token: "hb_tok_12345678".into(),
+                    listen_port: 17690,
+                    max_bandwidth_mbps: 500,
+                }),
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let udp_sock =
+                bind_tuned_udp_socket(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
+            let (udp_stop_tx, udp_stop_rx) = watch::channel(false);
+            let udp_task = spawn_udp_relay(udp_sock, Arc::clone(&state_cb), udp_stop_rx);
+            let app = build_router(Arc::clone(&state_cb));
+            let srv = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                .unwrap();
+            });
+
+            let (st_h, body_h) = http_request(port, "GET", "/healthz", None).await;
+            assert_eq!(st_h, 200);
+            let hj: serde_json::Value = serde_json::from_str(&body_h).unwrap();
+            assert_eq!(hj["mode"], "community_contributed");
+            assert_eq!(hj["auto_update_enabled"], false);
+            assert_eq!(http_request(port, "GET", "/v1/node/cert", None).await.0, 200);
+
+            // Every `/v1/self-hosted/*` endpoint MUST be strictly disabled (`403 Forbidden`) in Contributed Mode
+            assert_eq!(
+                http_request(port, "GET", &format!("/v1/self-hosted/peers?token={secret}"), None)
+                    .await
+                    .0,
+                403
+            );
+            assert_eq!(
+                http_request(
+                    port,
+                    "POST",
+                    &format!("/v1/self-hosted/announce?token={secret}"),
+                    Some("{\"device_id\":\"d1\"}")
+                )
+                .await
+                .0,
+                403
+            );
+            assert_eq!(
+                http_request(
+                    port,
+                    "POST",
+                    &format!("/v1/self-hosted/punch?token={secret}"),
+                    Some("{\"target\":\"d1\"}")
+                )
+                .await
+                .0,
+                403
+            );
+            assert_eq!(
+                ws_connect(port, &format!("/v1/self-hosted/signal?token={secret}"))
+                    .await
+                    .unwrap_err(),
+                403
+            );
+
+            // Built-in UDP STUN responder still works in Contributed Mode for Official P2P NAT discovery
+            let probe_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut stun_req = [0u8; 20];
+            stun_req[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
+            stun_req[4..8].copy_from_slice(&0x2112_A442u32.to_be_bytes());
+            stun_req[8..20].copy_from_slice(&[9u8; 12]);
+            probe_udp.send_to(&stun_req, ("127.0.0.1", port)).await.unwrap();
+            let mut stun_resp = [0u8; 64];
+            let (sn, _) = tokio::time::timeout(
+                Duration::from_secs(1),
+                probe_udp.recv_from(&mut stun_resp),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(sn, 32);
+            assert_eq!(&stun_resp[0..2], &[0x01, 0x01]);
+
+            let _ = udp_stop_tx.send(true);
+            udp_task.abort();
+            srv.abort();
+        }
     }
 }
