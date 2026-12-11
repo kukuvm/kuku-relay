@@ -52,7 +52,7 @@ curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/inst
 Or download and verify the GitHub Release binary directly:
 
 ```bash
-# Linux x86_64 (also available: linux-aarch64, darwin-arm64, windows-x86_64.exe)
+# Linux x86_64 (also available: linux-aarch64, darwin-arm64, darwin-x86_64, windows-x86_64.exe)
 curl -fLO https://github.com/kukuvm/kuku-relay/releases/latest/download/kuku-relay-linux-x86_64
 curl -fLO https://github.com/kukuvm/kuku-relay/releases/latest/download/kuku-relay-linux-x86_64.sha256
 sha256sum -c kuku-relay-linux-x86_64.sha256

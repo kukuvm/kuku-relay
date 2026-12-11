@@ -40,6 +40,10 @@ jobs:
             target: aarch64-apple-darwin
             asset: kuku-relay-darwin-arm64
             alias: ""
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: kuku-relay-darwin-x86_64
+            alias: kuku-relay-darwin-x64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: kuku-relay-windows-x86_64.exe
