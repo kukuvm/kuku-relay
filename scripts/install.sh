@@ -274,6 +274,10 @@ download_verified_binary() {
       rm -f "$tmp_sha"
       echo "SHA-256 verified (${act_sha})."
       chmod 0755 "$tmp_bin"
+      if ! "$tmp_bin" --version >/dev/null 2>&1; then
+        echo "WARN: Downloaded binary from ${src_url} cannot execute on this OS/libc; trying fallback mirror/source..." >&2
+        continue
+      fi
       mv -f "$tmp_bin" "$dest_bin"
       return 0
     fi
@@ -335,8 +339,12 @@ else
     "$(command -v kuku-relay 2>/dev/null || true)" \
     "${HOME}/.local/bin/kuku-relay"; do
     if [[ -n "$candidate" && -x "$candidate" ]]; then
-      BIN_PATH="$candidate"
-      break
+      if "$candidate" --version >/dev/null 2>&1; then
+        BIN_PATH="$candidate"
+        break
+      else
+        echo "WARN: Existing binary ${candidate} failed runtime check (e.g. legacy GLIBC mismatch); re-downloading static release binary..." >&2
+      fi
     fi
   done
 
@@ -546,13 +554,19 @@ EOF
   systemctl daemon-reload
   systemctl enable kuku-relay.service >/dev/null 2>&1 || true
   systemctl restart kuku-relay.service
+  HEALTH_OK=0
   for _ in $(seq 1 30); do
     if curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+      HEALTH_OK=1
       break
     fi
     sleep 0.2
   done
   journalctl -u kuku-relay.service -n 28 --no-pager || true
+  if [[ "$HEALTH_OK" -ne 1 ]] || ! systemctl is-active --quiet kuku-relay.service; then
+    echo "ERROR: kuku-relay.service failed to pass health check on 127.0.0.1:${PORT}/healthz." >&2
+    exit 1
+  fi
   exit 0
 fi
 

@@ -14,14 +14,21 @@ description = "High-performance self-hosted relay and peer discovery server for 
 axum = { version = "0.8", features = ["ws"] }
 bytes = "1.10"
 ed25519-dalek = "2.2"
+futures-core = "0.3"
 futures-util = "0.3"
+hyper = { version = "1.0", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto", "service"] }
 rand = "0.9"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-pki-types = "1.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 socket2 = "0.6"
-tokio = { version = "1.43", features = ["net", "sync", "time", "rt", "rt-multi-thread", "macros", "signal"] }
+tokio = { version = "1.43", features = ["io-util", "net", "sync", "time", "rt", "rt-multi-thread", "macros", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tower-service = "0.3"
 
 [profile.release]
 lto = "thin"

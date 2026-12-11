@@ -100,8 +100,13 @@ fi
 CURRENT_VER="not-installed"
 CURRENT_SHA=""
 if [[ -x "$BIN_PATH" ]]; then
-  CURRENT_VER="$("$BIN_PATH" --version 2>/dev/null | awk '{print $2}' || echo "unknown")"
-  CURRENT_SHA="$(sha256_file "$BIN_PATH" | tr '[:upper:]' '[:lower:]')"
+  if RAW_CUR_VER="$("$BIN_PATH" --version 2>/dev/null)"; then
+    CURRENT_VER="$(printf '%s' "$RAW_CUR_VER" | awk '{print $2}')"
+    CURRENT_SHA="$(sha256_file "$BIN_PATH" | tr '[:upper:]' '[:lower:]')"
+  else
+    CURRENT_VER="broken-binary"
+    CURRENT_SHA=""
+  fi
 fi
 
 TMP_SHA="$(mktemp)"
@@ -311,7 +316,7 @@ if [[ "$NO_RESTART" -eq 1 ]]; then
   exit 0
 fi
 
-if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet kuku-relay.service 2>/dev/null; then
+if command -v systemctl >/dev/null 2>&1 && { systemctl is-active --quiet kuku-relay.service 2>/dev/null || systemctl is-failed --quiet kuku-relay.service 2>/dev/null || [[ -f /etc/systemd/system/kuku-relay.service ]]; }; then
   echo "Restarting kuku-relay.service (preserving /etc/kuku-relay/kuku-relay.env, /etc/kuku-relay/relay.env, and /var/lib/kuku-relay/*)..."
   systemctl restart kuku-relay.service
   systemctl status kuku-relay.service --no-pager -n 10 || true
