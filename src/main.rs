@@ -3,13 +3,12 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use axum::serve::ListenerExt;
 use kuku_relay::{
     ContributedRelayConfig, PROTOCOL_VERSION, RelayConfig, RelayState, bind_random_high_port_sync,
     bind_tuned_addr_str_sync, bind_tuned_udp_socket, build_router, detect_primary_local_ip,
     enroll_contributed_node, generate_access_key, generate_ed25519_keypair,
-    load_contributed_credentials, save_contributed_credentials, spawn_contributed_cloud_workers,
-    spawn_udp_relay, tune_accepted_tcp_stream, validate_access_key,
+    load_contributed_credentials, save_contributed_credentials, serve_dual_mode_listener,
+    spawn_contributed_cloud_workers, spawn_udp_relay, validate_access_key,
 };
 
 fn cli_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -169,6 +168,7 @@ fn print_startup_banner(
     access_key: &str,
     pubkey_hex: Option<&str>,
     max_sessions: usize,
+    tls_enabled: bool,
 ) {
     let listen_port = bind_addr.port();
     let external_port = public_port_override.filter(|&p| p > 0).unwrap_or(listen_port);
@@ -176,7 +176,10 @@ fn print_startup_banner(
         "" | "0.0.0.0" | "::" => detect_primary_local_ip(),
         other => other.to_owned(),
     };
-    let endpoint = format!("ws://{display_ip}:{external_port}");
+    let ws_scheme = if tls_enabled { "wss" } else { "ws" };
+    let http_scheme = if tls_enabled { "https" } else { "http" };
+    let endpoint = format!("{ws_scheme}://{display_ip}:{external_port}");
+    let https_endpoint = format!("{http_scheme}://{display_ip}:{external_port}");
     let sessions_label = if max_sessions == 0 {
         "Unlimited".to_owned()
     } else {
@@ -188,7 +191,11 @@ fn print_startup_banner(
     println!("  KuKu Relay v{} - Ready", env!("CARGO_PKG_VERSION"));
     println!("========================================================================");
     println!();
-    println!("  Status          : Running (Dual-Channel TCP/WS + KRP-UDP)");
+    println!(
+        "  Status          : Running (Dual-Channel {}/{} + KRP-HTTP v1 + KRP-UDP)",
+        ws_scheme.to_ascii_uppercase(),
+        http_scheme.to_ascii_uppercase()
+    );
     println!("  Protocol        : v{PROTOCOL_VERSION} (End-to-End Encrypted X25519 + ChaCha20-Poly1305)");
     println!("  Listen Address  : {bind_addr}");
     println!("  Session Limit   : {sessions_label}");
@@ -200,14 +207,15 @@ fn print_startup_banner(
     println!("  Client Configuration");
     println!("------------------------------------------------------------------------");
     println!();
-    println!("  Server URL      : {endpoint}");
+    println!("  WS/WSS URL      : {endpoint}");
+    println!("  HTTP/HTTPS URL  : {https_endpoint}  (Web Remote HTTPS Tunnel Mode)");
     println!("  Host:Port       : {display_ip}:{external_port}");
     println!("  Access Key      : {access_key}");
     if let Some(pk) = pubkey_hex {
         println!("  Public Key      : {pk}");
     }
     println!();
-    println!("  Health Check    : http://{display_ip}:{external_port}/healthz");
+    println!("  Health Check    : {https_endpoint}/healthz");
     println!();
     println!("========================================================================");
     println!();
@@ -219,6 +227,7 @@ fn print_contributed_startup_banner(
     public_port_override: Option<u16>,
     contrib: &ContributedRelayConfig,
     max_sessions: usize,
+    tls_enabled: bool,
 ) {
     let listen_port = bind_addr.port();
     let external_port = public_port_override.filter(|&p| p > 0).unwrap_or(listen_port);
@@ -226,6 +235,7 @@ fn print_contributed_startup_banner(
         "" | "0.0.0.0" | "::" => detect_primary_local_ip(),
         other => other.to_owned(),
     };
+    let http_scheme = if tls_enabled { "https" } else { "http" };
     let sessions_label = if max_sessions == 0 {
         "Unlimited".to_owned()
     } else {
@@ -244,10 +254,18 @@ fn print_contributed_startup_banner(
     println!("  Auto-Update     : Permanently Disabled (Zero Self-Update Code)");
     println!("  Node ID         : {}", contrib.node_id);
     println!("  Listen Address  : {bind_addr} (Public: {display_ip}:{external_port})");
+    println!(
+        "  HTTPS / Web     : {}",
+        if tls_enabled {
+            format!("Enabled (wss://{display_ip}:{external_port} & https://{display_ip}:{external_port})")
+        } else {
+            "Plain WS/HTTP (set --tls-cert/--tls-key or reverse proxy for Web Remote HTTPS)".to_owned()
+        }
+    );
     println!("  Max Bandwidth   : {} Mbps", contrib.max_bandwidth_mbps);
     println!("  Session Limit   : {sessions_label}");
     println!("  Heartbeat URL   : {}", contrib.heartbeat_url);
-    println!("  Health Check    : http://{display_ip}:{external_port}/healthz");
+    println!("  Health Check    : {http_scheme}://{display_ip}:{external_port}/healthz");
     println!();
     println!("========================================================================");
     println!();
@@ -303,6 +321,8 @@ async fn main() {
                --public-ip <HOST>       Public IP or domain displayed in connection summary (or RELAY_PUBLIC_IP)\n  \
                --pubkey <HEX>           Optional 64-hex Ed25519 public key fingerprint (or KUKU_RELAY_PUBKEY)\n  \
                --max-sessions <N>       Optional concurrent session ceiling (0 = unlimited, default: 0)\n  \
+               --tls-cert <PATH>        Optional TLS fullchain PEM for single-port WSS + HTTPS mode (or RELAY_TLS_CERT)\n  \
+               --tls-key <PATH>         Optional TLS private key PEM for single-port WSS + HTTPS mode (or RELAY_TLS_KEY)\n  \
                --trust-proxy            Honor X-Forwarded-For / X-Real-IP from local reverse proxies\n  \
                --keygen                 Generate an Ed25519 keypair JSON and exit\n  \
                --version, -V            Print version and exit\n  \
@@ -476,6 +496,38 @@ async fn main() {
         std::process::exit(1);
     });
 
+    let tls_cert_pem = cli_flag(&args, "--tls-cert")
+        .map(str::to_owned)
+        .or_else(|| non_empty_env("RELAY_TLS_CERT"))
+        .map(|p| {
+            std::fs::read_to_string(&p).unwrap_or_else(|e| {
+                eprintln!("FATAL: failed to read TLS certificate '{p}': {e}");
+                std::process::exit(1);
+            })
+        })
+        .or_else(|| non_empty_env("RELAY_TLS_CERT_PEM"));
+    let tls_key_pem = cli_flag(&args, "--tls-key")
+        .map(str::to_owned)
+        .or_else(|| non_empty_env("RELAY_TLS_KEY"))
+        .map(|p| {
+            std::fs::read_to_string(&p).unwrap_or_else(|e| {
+                eprintln!("FATAL: failed to read TLS private key '{p}': {e}");
+                std::process::exit(1);
+            })
+        })
+        .or_else(|| non_empty_env("RELAY_TLS_KEY_PEM"));
+    if tls_cert_pem.is_some() != tls_key_pem.is_some() {
+        eprintln!("FATAL: --tls-cert and --tls-key must be provided together");
+        std::process::exit(1);
+    }
+    if let (Some(cert_pem), Some(key_pem)) = (tls_cert_pem.as_deref(), tls_key_pem.as_deref()) {
+        state.set_tls_pem(cert_pem, key_pem).unwrap_or_else(|e| {
+            eprintln!("FATAL: {e}");
+            std::process::exit(1);
+        });
+    }
+    let tls_enabled = state.is_tls_enabled();
+
     if contributed_cfg_opt.is_some() {
         spawn_contributed_cloud_workers(std::sync::Arc::clone(&state), local_addr.port());
     }
@@ -484,7 +536,7 @@ async fn main() {
     let udp_handle = bind_tuned_udp_socket(local_addr)
         .ok()
         .map(|udp| spawn_udp_relay(udp, std::sync::Arc::clone(&state), udp_stop_rx));
-    let app = build_router(state);
+    let app = build_router(std::sync::Arc::clone(&state));
     let listener = tokio::net::TcpListener::from_std(std_listener)
         .expect("failed to convert std listener to tokio listener");
 
@@ -495,6 +547,7 @@ async fn main() {
             public_port_override,
             contrib,
             max_sessions,
+            tls_enabled,
         );
     } else if let Some(ref access_key) = access_key_opt {
         print_startup_banner(
@@ -504,14 +557,11 @@ async fn main() {
             access_key,
             server_pubkey_hex.as_deref(),
             max_sessions,
+            tls_enabled,
         );
     }
 
-    axum::serve(
-        listener.tap_io(tune_accepted_tcp_stream),
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
+    serve_dual_mode_listener(listener, state, app, async move {
         shutdown_signal().await;
         let _ = udp_stop_tx.send(true);
     })

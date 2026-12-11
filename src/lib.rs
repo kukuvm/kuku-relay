@@ -7,8 +7,11 @@
 //! - Mandatory shared Access Key (`>= 8` characters) verified via length-hiding constant-time
 //!   SHA-256 digest comparison, paired with a 64-sharded per-IP failed-authentication limiter.
 //! - Unlimited throughput and concurrent sessions by default, supporting dedicated control
-//!   (`/v1/relay/{id}`) and media (`/v1/relay/{id}__media`) WebSocket lanes plus the `KRP-UDP`
-//!   datagram fast-path.
+//!   (`/v1/relay/{id}`) and media (`/v1/relay/{id}__media`) WebSocket lanes, `KRP-HTTP v1`
+//!   pure-HTTPS tunnel endpoints (`/v1/relay-http/{id}/*`), single-port TLS (`wss://` + `https://`),
+//!   and the `KRP-UDP` datagram fast-path.
+
+pub(crate) mod http_relay;
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -129,7 +132,12 @@ pub struct RelayConfig {
     pub contributed: Option<ContributedRelayConfig>,
 }
 
-type PendingPeerBundle = (WebSocket, String, u64);
+pub(crate) enum RelayEndpoint {
+    Ws(Box<WebSocket>),
+    Http(Arc<http_relay::HttpRelayTunnelHub>),
+}
+
+type PendingPeerBundle = (RelayEndpoint, String, u64);
 
 struct PendingSession {
     host_slot: Option<(oneshot::Sender<PendingPeerBundle>, String, u64)>,
@@ -377,6 +385,8 @@ pub struct RelayState {
     pub started_at: Instant,
     session_shards: Vec<AsyncMutex<HashMap<String, VecDeque<PendingSession>>>>,
     stream_shards: Vec<AsyncMutex<HashMap<String, VecDeque<PendingStreamPipe>>>>,
+    pub(crate) http_tunnel_shards:
+        Vec<AsyncMutex<HashMap<String, Arc<http_relay::HttpRelayTunnelHub>>>>,
     #[allow(clippy::type_complexity)]
     substream_cancel_shards: Vec<RwLock<HashMap<String, (watch::Sender<bool>, u64)>>>,
     udp_shards: Vec<RwLock<HashMap<u64, UdpSessionPair>>>,
@@ -387,6 +397,7 @@ pub struct RelayState {
     ip_auth_shards: Vec<AsyncMutex<HashMap<String, (u32, Instant)>>>,
     jti_shards: Vec<AsyncMutex<HashMap<String, u64>>>,
     meter_shards: Vec<RwLock<HashMap<String, Arc<SessionMeterEntry>>>>,
+    tls_acceptor: RwLock<Option<tokio_rustls::TlsAcceptor>>,
 }
 
 fn hash_shard(key: &str, count: usize) -> usize {
@@ -420,11 +431,38 @@ fn is_valid_session_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
-fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256_bytes(input: &[u8]) -> [u8; 32] {
     let digest = Sha256::digest(input);
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
     out
+}
+
+pub fn build_tls_acceptor_from_pem(
+    cert_pem: &str,
+    key_pem: &str,
+) -> Result<tokio_rustls::TlsAcceptor, String> {
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("invalid TLS certificate PEM: {e}"))?;
+    if certs.is_empty() {
+        return Err("TLS certificate PEM contains no certificates".into());
+    }
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .map_err(|e| format!("invalid TLS private key PEM: {e}"))?;
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS protocol config failed: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("TLS certificate/key mismatch: {e}"))?;
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(cfg)))
 }
 
 impl RelayState {
@@ -461,6 +499,9 @@ impl RelayState {
             .map(|_| AsyncMutex::new(HashMap::new()))
             .collect();
         let stream_shards = (0..SESSION_SHARDS)
+            .map(|_| AsyncMutex::new(HashMap::new()))
+            .collect();
+        let http_tunnel_shards = (0..SESSION_SHARDS)
             .map(|_| AsyncMutex::new(HashMap::new()))
             .collect();
         let substream_cancel_shards = (0..SESSION_SHARDS)
@@ -504,6 +545,7 @@ impl RelayState {
             started_at: Instant::now(),
             session_shards,
             stream_shards,
+            http_tunnel_shards,
             substream_cancel_shards,
             udp_shards,
             peer_shards,
@@ -513,6 +555,7 @@ impl RelayState {
             ip_auth_shards,
             jti_shards,
             meter_shards,
+            tls_acceptor: RwLock::new(None),
         });
 
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -524,6 +567,23 @@ impl RelayState {
 
     pub fn new(config: RelayConfig) -> Arc<Self> {
         Self::try_new(config).expect("valid Access Key (>= 8 chars) is required")
+    }
+
+    pub fn is_tls_enabled(&self) -> bool {
+        self.tls_acceptor
+            .read()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn set_tls_pem(&self, cert_pem: &str, key_pem: &str) -> Result<(), String> {
+        let acceptor = build_tls_acceptor_from_pem(cert_pem, key_pem)?;
+        let mut wg = self
+            .tls_acceptor
+            .write()
+            .map_err(|_| "tls_acceptor lock poisoned".to_owned())?;
+        *wg = Some(acceptor);
+        Ok(())
     }
 
     fn verify_key_constant_time(&self, candidate: &str) -> bool {
@@ -618,6 +678,10 @@ impl RelayState {
             let mut stg = self.stream_shards[sidx].lock().await;
             stg.remove(&stream_key);
         }
+        let mut http_keys = Vec::with_capacity(sub_keys.len() + 1);
+        http_keys.push(primary_sid.to_owned());
+        http_keys.extend(sub_keys);
+        http_relay::reap_http_tunnels_for_keys(self, &http_keys).await;
     }
 }
 
@@ -1643,6 +1707,8 @@ pub fn spawn_contributed_cloud_workers(state: Arc<RelayState>, listen_port: u16)
                 "socket_buf_mb": 8,
                 "udp_relay_enabled": true,
                 "max_parallel_lanes": 8,
+                "supports_http_tunnel": true,
+                "tls_enabled": hb_state.is_tls_enabled(),
                 "active_heartbeat_url": hb_cfg.heartbeat_url,
                 "last_update_status": "disabled_contributed_oss",
             });
@@ -1698,6 +1764,125 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+async fn relay_cors_middleware(req: Request, next: axum::middleware::Next) -> Response {
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static("*"));
+    if req.method() == axum::http::Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        let h = resp.headers_mut();
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        h.insert(header::VARY, HeaderValue::from_static("Origin"));
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, OPTIONS"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static(
+                "authorization, content-type, x-kuku-relay-key, cache-control",
+            ),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("x-kuku-relay-caps, content-length"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static("86400"),
+        );
+        return resp;
+    }
+
+    let mut resp = next.run(req).await;
+    if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+        let h = resp.headers_mut();
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        h.insert(header::VARY, HeaderValue::from_static("Origin"));
+        h.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("x-kuku-relay-caps, content-length"),
+        );
+    }
+    resp
+}
+
+/// Serves `app` on `listener`, automatically multiplexing TLS (`wss://` + `https://` HTTP/1.1 &
+/// HTTP/2 via `0x16` ClientHello byte-peeking when `state.set_tls_pem` is configured) and plain
+/// TCP (`ws://` + `http://`) on the same port.
+pub async fn serve_dual_mode_listener<F>(
+    listener: tokio::net::TcpListener,
+    state: Arc<RelayState>,
+    app: Router,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send,
+{
+    tokio::pin!(shutdown);
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            res = listener.accept() => res,
+        };
+        let Ok((mut tcp_stream, remote_addr)) = accepted else {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            continue;
+        };
+        tune_accepted_tcp_stream(&mut tcp_stream);
+        let tls_opt = state.tls_acceptor.read().ok().and_then(|g| g.clone());
+        let app_conn = app.clone();
+        tokio::spawn(async move {
+            serve_dual_mode_tcp_conn(tcp_stream, remote_addr, tls_opt, app_conn).await;
+        });
+    }
+    Ok(())
+}
+
+async fn serve_dual_mode_tcp_conn(
+    tcp_stream: tokio::net::TcpStream,
+    remote_addr: SocketAddr,
+    tls_opt: Option<tokio_rustls::TlsAcceptor>,
+    app: Router,
+) {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
+    use tower_service::Service;
+
+    let svc =
+        hyper::service::service_fn(move |mut req: axum::http::Request<hyper::body::Incoming>| {
+            req.extensions_mut().insert(ConnectInfo(remote_addr));
+            let mut router = app.clone();
+            async move { router.call(req.map(Body::new)).await }
+        });
+
+    if let Some(acceptor) = tls_opt {
+        let mut first_byte = [0u8; 1];
+        let is_tls_client_hello = matches!(
+            tokio::time::timeout(Duration::from_secs(5), tcp_stream.peek(&mut first_byte)).await,
+            Ok(Ok(1)) if first_byte[0] == 0x16
+        );
+        if is_tls_client_hello {
+            let Ok(Ok(tls_stream)) =
+                tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp_stream)).await
+            else {
+                return;
+            };
+            let _ = AutoConnBuilder::new(TokioExecutor::new())
+                .serve_connection_with_upgrades(TokioIo::new(tls_stream), svc)
+                .await;
+            return;
+        }
+    }
+
+    let _ = AutoConnBuilder::new(TokioExecutor::new())
+        .serve_connection_with_upgrades(TokioIo::new(tcp_stream), svc)
+        .await;
+}
+
 pub fn build_router(state: Arc<RelayState>) -> Router {
     let stream_routes = Router::new()
         .route(
@@ -1721,12 +1906,15 @@ pub fn build_router(state: Arc<RelayState>) -> Router {
         .route("/v1/rendezvous/whoami", get(api_whoami))
         .route("/v1/self-hosted/announce", post(api_announce))
         .route("/v1/self-hosted/peers", get(api_peers))
+        .route("/v1/peers", get(api_peers))
         .route("/v1/self-hosted/signal", get(ws_self_hosted_signal_upgrade))
         .route("/v1/self-hosted/punch", post(api_self_hosted_punch))
         .route("/v1/relay/{session_id}", get(ws_relay_upgrade))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .merge(http_relay::http_relay_routes())
         .merge(diag_routes)
         .merge(stream_routes)
+        .layer(axum::middleware::from_fn(relay_cors_middleware))
         .with_state(state)
 }
 
@@ -1917,7 +2105,7 @@ fn extract_peer_ip(trust_proxy: bool, headers: &HeaderMap, peer: Option<SocketAd
     }
 }
 
-fn capabilities_json() -> serde_json::Value {
+pub(crate) fn capabilities_json_with_tls(tls_enabled: bool) -> serde_json::Value {
     serde_json::json!({
         "protocol_version": PROTOCOL_VERSION,
         "max_parallel_lanes": 8,
@@ -1926,6 +2114,8 @@ fn capabilities_json() -> serde_json::Value {
         "supports_stun_udp": true,
         "supports_p2p_punch": true,
         "supports_diag_speedtest": true,
+        "supports_http_tunnel": true,
+        "tls_enabled": tls_enabled,
         "socket_buf_mb": 8,
         "effective_session_kbps": 0,
     })
@@ -1933,6 +2123,7 @@ fn capabilities_json() -> serde_json::Value {
 
 async fn api_healthz(State(state): State<Arc<RelayState>>) -> Response {
     let draining = state.draining.load(Ordering::Relaxed);
+    let tls_enabled = state.is_tls_enabled();
     let mode = if state.config.contributed.is_some() {
         "community_contributed"
     } else {
@@ -1951,6 +2142,7 @@ async fn api_healthz(State(state): State<Arc<RelayState>>) -> Response {
             "mode": mode,
             "node_id": node_id,
             "draining": draining,
+            "tls_enabled": tls_enabled,
             "auto_update_enabled": false,
             "version": env!("CARGO_PKG_VERSION"),
             "protocol_version": PROTOCOL_VERSION,
@@ -1961,7 +2153,7 @@ async fn api_healthz(State(state): State<Arc<RelayState>>) -> Response {
             "total_bytes_relayed": state.total_bytes_relayed.load(Ordering::Relaxed),
             "udp_migrations_total": state.udp_migrations_total.load(Ordering::Relaxed),
             "udp_fast_enabled": true,
-            "capabilities": capabilities_json(),
+            "capabilities": capabilities_json_with_tls(tls_enabled),
         })),
     )
         .into_response()
@@ -1990,10 +2182,10 @@ async fn api_node_cert(State(state): State<Arc<RelayState>>) -> Response {
     }
 }
 
-async fn api_capabilities() -> Response {
+async fn api_capabilities(State(state): State<Arc<RelayState>>) -> Response {
     (
         [(header::CACHE_CONTROL, "no-store")],
-        Json(capabilities_json()),
+        Json(capabilities_json_with_tls(state.is_tls_enabled())),
     )
         .into_response()
 }
@@ -2936,7 +3128,7 @@ async fn ws_relay_upgrade(
             .into_response();
     }
 
-    let caps_str = capabilities_json().to_string();
+    let caps_str = capabilities_json_with_tls(state.is_tls_enabled()).to_string();
     let sid_owned = clean_sid.to_owned();
     let role_owned = role.to_owned();
     let mut resp = ws
@@ -2946,7 +3138,7 @@ async fn ws_relay_upgrade(
         .max_message_size(16 * 1024 * 1024)
         .on_upgrade(move |socket| {
             handle_relay_pair(
-                socket,
+                RelayEndpoint::Ws(Box::new(socket)),
                 state,
                 sid_owned,
                 role_owned,
@@ -3138,8 +3330,8 @@ async fn http_stream_tunnel(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-async fn handle_relay_pair(
-    socket: WebSocket,
+pub(crate) async fn handle_relay_pair(
+    socket: RelayEndpoint,
     state: Arc<RelayState>,
     session_id: String,
     role: String,
@@ -3246,7 +3438,7 @@ async fn handle_relay_pair(
         return;
     };
 
-    bridge_two_ws(
+    bridge_two_peers(
         host_ws,
         ctrl_ws,
         state,
@@ -3309,9 +3501,113 @@ fn map_zero_copy_msg(
     }
 }
 
+enum RelayPeerRx {
+    Ws(Box<SplitStream<WebSocket>>),
+    Http(Arc<http_relay::HttpRelayTunnelHub>),
+}
+
+impl RelayPeerRx {
+    async fn next_msg(&mut self) -> Option<Message> {
+        match self {
+            Self::Ws(rx) => match rx.next().await {
+                Some(Ok(m)) => Some(m),
+                _ => None,
+            },
+            Self::Http(hub) => hub.recv_from_client().await,
+        }
+    }
+
+    fn try_next_ready(&mut self) -> ControlFlow<(), Option<Message>> {
+        match self {
+            Self::Ws(rx) => match rx.next().now_or_never() {
+                None => ControlFlow::Continue(None),
+                Some(Some(Ok(m))) => ControlFlow::Continue(Some(m)),
+                Some(_) => ControlFlow::Break(()),
+            },
+            Self::Http(hub) => ControlFlow::Continue(hub.try_recv_from_client()),
+        }
+    }
+}
+
+enum RelayPeerTx {
+    Ws(Box<SplitSink<WebSocket, Message>>),
+    Http(Arc<http_relay::HttpRelayTunnelHub>),
+}
+
+impl RelayPeerTx {
+    async fn feed_msg(&mut self, m: Message) -> Result<(), ()> {
+        match self {
+            Self::Ws(tx) => tx.feed(m).await.map_err(|_| ()),
+            Self::Http(hub) => match m {
+                Message::Binary(b) => hub.enqueue_downlink(http_relay::KIND_BINARY, b),
+                Message::Text(t) => hub.enqueue_downlink(
+                    http_relay::KIND_TEXT,
+                    axum::body::Bytes::copy_from_slice(t.as_bytes()),
+                ),
+                Message::Close(_) => {
+                    hub.mark_peer_closed();
+                    Err(())
+                }
+                Message::Ping(_) | Message::Pong(_) => Ok(()),
+            },
+        }
+    }
+
+    async fn flush_batch(&mut self) -> Result<(), ()> {
+        match self {
+            Self::Ws(tx) => tx.flush().await.map_err(|_| ()),
+            Self::Http(_) => Ok(()),
+        }
+    }
+
+    async fn send_close(&mut self, cf: Option<axum::extract::ws::CloseFrame>) {
+        match self {
+            Self::Ws(tx) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), tx.send(Message::Close(cf)))
+                    .await;
+            }
+            Self::Http(hub) => {
+                hub.mark_peer_closed();
+            }
+        }
+    }
+
+    async fn send_keepalive_ping(&mut self) -> bool {
+        match self {
+            Self::Ws(tx) => tokio::time::timeout(
+                Duration::from_secs(5),
+                tx.send(Message::Ping(bytes::Bytes::new())),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some(),
+            Self::Http(hub) => !hub.is_closed(),
+        }
+    }
+
+    fn close_on_peer_exit(&self) {
+        if let Self::Http(hub) = self {
+            hub.mark_peer_closed();
+        }
+    }
+}
+
+impl RelayEndpoint {
+    fn split(self) -> (RelayPeerTx, RelayPeerRx) {
+        match self {
+            Self::Ws(ws) => {
+                let (tx, rx) = (*ws).split();
+                (RelayPeerTx::Ws(Box::new(tx)), RelayPeerRx::Ws(Box::new(rx)))
+            }
+            Self::Http(hub) => (RelayPeerTx::Http(Arc::clone(&hub)), RelayPeerRx::Http(hub)),
+        }
+    }
+}
+
 async fn pump_one_way(
-    mut rx: SplitStream<WebSocket>,
-    mut tx: SplitSink<WebSocket, Message>,
+    mut rx: RelayPeerRx,
+    mut tx: RelayPeerTx,
     state: Arc<RelayState>,
     meter: Option<Arc<SessionMeterEntry>>,
     is_ctrl_to_host: bool,
@@ -3323,18 +3619,15 @@ async fn pump_one_way(
     loop {
         tokio::select! {
             biased;
-            msg = rx.next() => {
-                let Some(Ok(first)) = msg else { break; };
+            msg = rx.next_msg() => {
+                let Some(first) = msg else { break; };
                 match map_zero_copy_msg(first, &state, meter.as_deref(), is_ctrl_to_host) {
                     ControlFlow::Break(quota_cutoff) => {
                         let cf = quota_cutoff.then(|| axum::extract::ws::CloseFrame {
                             code: 4402,
                             reason: "relay_points_exhausted".into(),
                         });
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(2),
-                            tx.send(Message::Close(cf)),
-                        ).await;
+                        tx.send_close(cf).await;
                         break;
                     }
                     ControlFlow::Continue(None) => {}
@@ -3344,14 +3637,15 @@ async fn pump_one_way(
                         let mut send_close: Option<Option<axum::extract::ws::CloseFrame>> = None;
                         let batch_ok = {
                             let batch_fut = async {
-                                tx.feed(first_out).await.map_err(|_| ())?;
+                                tx.feed_msg(first_out).await?;
                                 for _ in 0..31 {
-                                    let Some(ready) = rx.next().now_or_never() else {
-                                        break;
-                                    };
-                                    let Some(Ok(next_m)) = ready else {
-                                        should_exit = true;
-                                        break;
+                                    let next_m = match rx.try_next_ready() {
+                                        ControlFlow::Continue(None) => break,
+                                        ControlFlow::Continue(Some(m)) => m,
+                                        ControlFlow::Break(()) => {
+                                            should_exit = true;
+                                            break;
+                                        }
                                     };
                                     match map_zero_copy_msg(next_m, &state, meter.as_deref(), is_ctrl_to_host) {
                                         ControlFlow::Break(quota_cutoff) => {
@@ -3363,12 +3657,12 @@ async fn pump_one_way(
                                             break;
                                         }
                                         ControlFlow::Continue(Some(out_m)) => {
-                                            tx.feed(out_m).await.map_err(|_| ())?;
+                                            tx.feed_msg(out_m).await?;
                                         }
                                         ControlFlow::Continue(None) => {}
                                     }
                                 }
-                                tx.flush().await.map_err(|_| ())
+                                tx.flush_batch().await
                             };
                             tokio::select! {
                                 biased;
@@ -3380,10 +3674,7 @@ async fn pump_one_way(
                             break;
                         }
                         if let Some(cf) = send_close {
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(2),
-                                tx.send(Message::Close(cf)),
-                            ).await;
+                            tx.send_close(cf).await;
                         }
                         if should_exit {
                             break;
@@ -3392,25 +3683,18 @@ async fn pump_one_way(
                 }
             }
             _ = ping_iv.tick() => {
-                if tokio::time::timeout(
-                    Duration::from_secs(5),
-                    tx.send(Message::Ping(bytes::Bytes::new())),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .is_none()
-                {
+                if !tx.send_keepalive_ping().await {
                     break;
                 }
             }
         }
     }
+    tx.close_on_peer_exit();
 }
 
-async fn bridge_two_ws(
-    host_ws: WebSocket,
-    ctrl_ws: WebSocket,
+async fn bridge_two_peers(
+    host_ep: RelayEndpoint,
+    ctrl_ep: RelayEndpoint,
     state: Arc<RelayState>,
     session_id: &str,
     host_tok: &str,
@@ -3459,8 +3743,17 @@ async fn bridge_two_ws(
         );
     }
 
-    let (host_tx, host_rx) = host_ws.split();
-    let (ctrl_tx, ctrl_rx) = ctrl_ws.split();
+    let http_ctrl_hub = match &ctrl_ep {
+        RelayEndpoint::Http(h) => Some(Arc::clone(h)),
+        RelayEndpoint::Ws(_) => None,
+    };
+    let http_host_hub = match &host_ep {
+        RelayEndpoint::Http(h) => Some(Arc::clone(h)),
+        RelayEndpoint::Ws(_) => None,
+    };
+
+    let (host_tx, host_rx) = host_ep.split();
+    let (ctrl_tx, ctrl_rx) = ctrl_ep.split();
 
     let mut h2c = tokio::spawn(pump_one_way(
         host_rx,
@@ -3505,6 +3798,13 @@ async fn bridge_two_ws(
                 h2c.abort();
             }
         }
+    }
+
+    if let Some(h) = http_ctrl_hub {
+        h.mark_peer_closed();
+    }
+    if let Some(h) = http_host_hub {
+        h.mark_peer_closed();
     }
 
     if !is_media_lane {
@@ -4920,5 +5220,153 @@ mod tests {
             udp_task.abort();
             srv.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn single_port_tls_https_tunnel_self_hosted_and_contributed_quota_enforcement() {
+        const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBczCCARmgAwIBAgIJAIESN7kICFCHMAoGCCqGSM49BAMCMBQxEjAQBgNVBAMM\n\
+CWxvY2FsaG9zdDAeFw0yNjEyMTExMDMzMzdaFw0yNzEyMTExMDMzMzdaMBQxEjAQ\n\
+BgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABHRsP90p\n\
+28d3g9rRQzbkLNO32L0BH2a33isyb/OpX1EDu6hEyJGABfLVrINPRcCqHf9s3Bma\n\
+1hzJTpg3TP5W0O2jVDBSMBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATAPBgNV\n\
+HRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIChDATBgNVHSUEDDAKBggrBgEFBQcD\n\
+ATAKBggqhkjOPQQDAgNIADBFAiAXJpEcWX27oKZxmZIg4qOnXkuIso5zY5Tyltwf\n\
+U+dRqAIhALub9UzXBHCTY52iVrOgtGHm17z2w6QoAv9Crpkv69Zq\n\
+-----END CERTIFICATE-----\n";
+        const TEST_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg4i1rSmakhkmAEq9P\n\
+Plgd9oWrdpNb9JOUmghsPmW18b2hRANCAAR0bD/dKdvHd4Pa0UM25CzTt9i9AR9m\n\
+t94rMm/zqV9RA7uoRMiRgAXy1ayDT0XAqh3/bNwZmtYcyU6YN0z+VtDt\n\
+-----END PRIVATE KEY-----\n";
+
+        // 1. Private Self-Hosted Mode with single-port TLS (`https://` + plain `ws://` on same port!)
+        let sh_key = "kuku_self_hosted_https_key_2026";
+        let state = RelayState::new(RelayConfig {
+            access_key: Some(sh_key.into()),
+            server_pubkey_hex: None,
+            max_sessions: 32,
+            trust_proxy: false,
+            contributed: None,
+        });
+        state.set_tls_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+        assert!(state.is_tls_enabled());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = build_router(Arc::clone(&state));
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let srv_state = Arc::clone(&state);
+        let srv = tokio::spawn(async move {
+            let _ = serve_dual_mode_listener(listener, srv_state, app, async {
+                let _ = stop_rx.await;
+            })
+            .await;
+        });
+
+        let root_cert = reqwest::Certificate::from_pem(TEST_CERT_PEM.as_bytes()).unwrap();
+        let https_client = reqwest::Client::builder()
+            .add_root_certificate(root_cert)
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        // `/healthz` over HTTPS advertises `supports_http_tunnel: true` & `tls_enabled: true` + CORS
+        let hz_resp = https_client
+            .get(format!("https://127.0.0.1:{port}/healthz"))
+            .header("Origin", "https://web-remote.kukuvm.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hz_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            hz_resp
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://web-remote.kukuvm.com")
+        );
+        let hz_json: serde_json::Value = hz_resp.json().await.unwrap();
+        assert_eq!(hz_json["tls_enabled"], true);
+        assert_eq!(hz_json["capabilities"]["supports_http_tunnel"], true);
+
+        // `/v1/self-hosted/peers` and `/v1/peers` alias both work over HTTPS
+        let peers_resp = https_client
+            .get(format!(
+                "https://127.0.0.1:{port}/v1/peers?token={sh_key}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(peers_resp.status(), reqwest::StatusCode::OK);
+
+        // Host connects via plain WS on `port`, Web Controller connects via HTTPS `/v1/relay-http/` on `port`!
+        let sid = "room-sh-https-01";
+        let host_join = tokio::spawn(async move {
+            ws_connect(port, &format!("/v1/relay/{sid}?role=host&token={sh_key}"))
+                .await
+                .unwrap()
+        });
+
+        let init_poll = https_client
+            .get(format!(
+                "https://127.0.0.1:{port}/v1/relay-http/{sid}/poll?role=controller&token={sh_key}&ack=0&wait_ms=80&claim=1"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init_poll.status(), reqwest::StatusCode::OK);
+
+        let (mut host_stream, mut host_rem) = host_join.await.unwrap();
+        host_stream
+            .write_all(&encode_client_binary_frame(b"sh-host-frame-alpha"))
+            .await
+            .unwrap();
+
+        let poll_bytes = https_client
+            .get(format!(
+                "https://127.0.0.1:{port}/v1/relay-http/{sid}/poll?role=controller&token={sh_key}&ack=0&wait_ms=1500&claim=1"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(poll_bytes[0], 0x01);
+        assert_eq!(&poll_bytes[13..13 + 19], b"sh-host-frame-alpha");
+
+        let mut up_frame = Vec::new();
+        up_frame.push(0x01);
+        up_frame.extend_from_slice(&0u64.to_le_bytes());
+        up_frame.extend_from_slice(&(18u32).to_le_bytes());
+        up_frame.extend_from_slice(b"sh-ctrl-input-beta");
+
+        let up_resp = https_client
+            .post(format!(
+                "https://127.0.0.1:{port}/v1/relay-http/{sid}/up?role=controller&token={sh_key}&seq=1&ack=1"
+            ))
+            .body(up_frame)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up_resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let mut tmp = [0u8; 256];
+        while host_rem.len() < 2 + 18 {
+            let n = tokio::time::timeout(Duration::from_secs(2), host_stream.read(&mut tmp))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            host_rem.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(host_rem[0], 0x82);
+        assert_eq!(host_rem[1] as usize, 18);
+        assert_eq!(&host_rem[2..2 + 18], b"sh-ctrl-input-beta");
+
+        let _ = stop_tx.send(());
+        srv.abort();
     }
 }

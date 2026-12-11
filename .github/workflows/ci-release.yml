@@ -29,11 +29,11 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
             asset: kuku-relay-linux-x86_64
             alias: kuku-relay-linux-x64
           - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
             asset: kuku-relay-linux-aarch64
             alias: ""
           - os: macos-latest
@@ -47,6 +47,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install musl static toolchain on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools file
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -54,12 +59,20 @@ jobs:
       - name: Build release binary & SHA-256
         shell: bash
         run: |
-          cargo build --release --target ${{ matrix.target }}
+          cargo build --release --locked --target ${{ matrix.target }}
           mkdir -p dist
           if [[ "${{ matrix.target }}" == *windows* ]]; then
             cp "target/${{ matrix.target }}/release/kuku-relay.exe" "dist/${{ matrix.asset }}"
           else
             cp "target/${{ matrix.target }}/release/kuku-relay" "dist/${{ matrix.asset }}"
+          fi
+          if [[ "${{ matrix.target }}" == *-linux-musl ]]; then
+            chmod 0755 "dist/${{ matrix.asset }}"
+            if file "dist/${{ matrix.asset }}" | grep -q "dynamically linked"; then
+              echo "ERROR: dist/${{ matrix.asset }} is dynamically linked; expected static musl binary for Ubuntu 18.04/20.04/22.04+ compatibility!" >&2
+              exit 1
+            fi
+            "dist/${{ matrix.asset }}" --version
           fi
           (
             cd dist
