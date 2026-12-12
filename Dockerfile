@@ -2,7 +2,7 @@ FROM rust:1-bookworm AS builder
 WORKDIR /src
 ARG KUKU_RELAY_BUILD_VERSION=""
 ENV KUKU_RELAY_BUILD_VERSION=${KUKU_RELAY_BUILD_VERSION}
-COPY Cargo.toml Cargo.lock build.rs ./
+COPY Cargo.toml Cargo.lock build.rs VERSION* ./
 COPY src ./src
 RUN cargo build --release --locked
 

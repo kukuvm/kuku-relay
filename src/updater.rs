@@ -212,9 +212,9 @@ pub fn hex_decode_exact<const N: usize>(raw: &str) -> Option<[u8; N]> {
         return None;
     }
     let mut out = [0u8; N];
-    for (i, pair) in clean.chunks_exact(2).enumerate() {
-        let hi = nibble(pair[0])?;
-        let lo = nibble(pair[1])?;
+    for (i, &[b0, b1]) in clean.as_chunks::<2>().0.iter().enumerate() {
+        let hi = nibble(b0)?;
+        let lo = nibble(b1)?;
         out[i] = (hi << 4) | lo;
     }
     Some(out)
@@ -286,7 +286,7 @@ pub fn is_public_routable_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let oct = v4.octets();
-            if v4.is_loopback()
+            !(v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_multicast()
@@ -294,28 +294,25 @@ pub fn is_public_routable_ip(ip: IpAddr) -> bool {
                 || v4.is_unspecified()
                 || oct[0] == 0
                 || oct[0] >= 240
-                || (oct[0] == 100 && (oct[1] & 0xC0) == 64)
-            {
-                return false;
-            }
-            true
+                || (oct[0] == 100 && (oct[1] & 0xC0) == 64))
         }
         IpAddr::V6(v6) => {
             if let Some(mapped_v4) = v6.to_ipv4_mapped() {
                 return is_public_routable_ip(IpAddr::V4(mapped_v4));
             }
             let seg = v6.segments();
-            if v6.is_loopback()
+            !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || v6.is_unique_local()
                 || v6.is_unicast_link_local()
                 || (seg[0] & 0xffc0) == 0xfec0
-                || (seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0)
-            {
-                return false;
-            }
-            true
+                || (seg[0] == 0
+                    && seg[1] == 0
+                    && seg[2] == 0
+                    && seg[3] == 0
+                    && seg[4] == 0
+                    && seg[5] == 0))
         }
     }
 }
