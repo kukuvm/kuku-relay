@@ -398,6 +398,7 @@ pub struct RelayState {
     jti_shards: Vec<AsyncMutex<HashMap<String, u64>>>,
     meter_shards: Vec<RwLock<HashMap<String, Arc<SessionMeterEntry>>>>,
     tls_acceptor: RwLock<Option<tokio_rustls::TlsAcceptor>>,
+    pub(crate) active_udp_port: std::sync::atomic::AtomicU16,
 }
 
 fn hash_shard(key: &str, count: usize) -> usize {
@@ -556,6 +557,7 @@ impl RelayState {
             jti_shards,
             meter_shards,
             tls_acceptor: RwLock::new(None),
+            active_udp_port: std::sync::atomic::AtomicU16::new(0),
         });
 
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -848,6 +850,9 @@ pub fn spawn_udp_relay(
     state: Arc<RelayState>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
+    if let Ok(sa) = udp.local_addr() {
+        state.active_udp_port.store(sa.port(), Ordering::Relaxed);
+    }
     const MAGIC: [u8; 2] = *b"KU";
     const PKT_RELAY_BIND: u8 = 0x05;
     const PKT_RELAY_BIND_ACK: u8 = 0x06;
@@ -2105,8 +2110,8 @@ fn extract_peer_ip(trust_proxy: bool, headers: &HeaderMap, peer: Option<SocketAd
     }
 }
 
-pub(crate) fn capabilities_json_with_tls(tls_enabled: bool) -> serde_json::Value {
-    serde_json::json!({
+pub(crate) fn capabilities_json_with_tls(tls_enabled: bool, udp_port: u16) -> serde_json::Value {
+    let mut obj = serde_json::json!({
         "protocol_version": PROTOCOL_VERSION,
         "max_parallel_lanes": 8,
         "supports_raw_stream": true,
@@ -2118,7 +2123,13 @@ pub(crate) fn capabilities_json_with_tls(tls_enabled: bool) -> serde_json::Value
         "tls_enabled": tls_enabled,
         "socket_buf_mb": 8,
         "effective_session_kbps": 0,
-    })
+    });
+    if udp_port > 0
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert("udp_port".to_owned(), serde_json::json!(udp_port));
+    }
+    obj
 }
 
 async fn api_healthz(State(state): State<Arc<RelayState>>) -> Response {
@@ -2153,7 +2164,10 @@ async fn api_healthz(State(state): State<Arc<RelayState>>) -> Response {
             "total_bytes_relayed": state.total_bytes_relayed.load(Ordering::Relaxed),
             "udp_migrations_total": state.udp_migrations_total.load(Ordering::Relaxed),
             "udp_fast_enabled": true,
-            "capabilities": capabilities_json_with_tls(tls_enabled),
+            "capabilities": capabilities_json_with_tls(
+                tls_enabled,
+                state.active_udp_port.load(Ordering::Relaxed),
+            ),
         })),
     )
         .into_response()
@@ -2185,7 +2199,10 @@ async fn api_node_cert(State(state): State<Arc<RelayState>>) -> Response {
 async fn api_capabilities(State(state): State<Arc<RelayState>>) -> Response {
     (
         [(header::CACHE_CONTROL, "no-store")],
-        Json(capabilities_json_with_tls(state.is_tls_enabled())),
+        Json(capabilities_json_with_tls(
+            state.is_tls_enabled(),
+            state.active_udp_port.load(Ordering::Relaxed),
+        )),
     )
         .into_response()
 }
@@ -3128,7 +3145,11 @@ async fn ws_relay_upgrade(
             .into_response();
     }
 
-    let caps_str = capabilities_json_with_tls(state.is_tls_enabled()).to_string();
+    let caps_str = capabilities_json_with_tls(
+        state.is_tls_enabled(),
+        state.active_udp_port.load(Ordering::Relaxed),
+    )
+    .to_string();
     let sid_owned = clean_sid.to_owned();
     let role_owned = role.to_owned();
     let mut resp = ws
@@ -3638,7 +3659,9 @@ async fn pump_one_way(
                         let batch_ok = {
                             let batch_fut = async {
                                 tx.feed_msg(first_out).await?;
-                                for _ in 0..31 {
+                                // Cap micro-batch coalescing to <= 3 ready follow-up frames so live
+                                // video frames flush immediately instead of clumping 32 frames.
+                                for _ in 0..3 {
                                     let next_m = match rx.try_next_ready() {
                                         ControlFlow::Continue(None) => break,
                                         ControlFlow::Continue(Some(m)) => m,
