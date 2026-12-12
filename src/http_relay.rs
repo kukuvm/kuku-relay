@@ -642,7 +642,11 @@ async fn get_or_attach_http_tunnel(
 }
 
 fn apply_unbuffered_binary_headers(state: &RelayState, resp: &mut Response) {
-    let caps_str = capabilities_json_with_tls(state.is_tls_enabled()).to_string();
+    let caps_str = capabilities_json_with_tls(
+        state.is_tls_enabled(),
+        state.active_udp_port.load(Ordering::Relaxed),
+    )
+    .to_string();
     let h = resp.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
