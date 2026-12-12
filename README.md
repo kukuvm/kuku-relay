@@ -26,7 +26,7 @@ All release binaries and container images in [GitHub Releases](https://github.co
 - **Mandatory Access Key + End-to-End Encryption**: Every endpoint requires a shared Access Key (`>= 8` characters) verified via constant-time SHA-256 comparison with per-IP brute-force rate limiting (`429`). Payloads are end-to-end encrypted (`X25519 + ChaCha20-Poly1305`) between endpoints so the relay never inspects screen frames or input events.
 - **Zero-Login Direct P2P Hole-Punching + Built-in STUN**: Includes a built-in RFC 5389 STUN responder on the same UDP port and real-time rendezvous signaling (`/v1/self-hosted/signal` + `/v1/self-hosted/punch`) so clients connected to a private self-hosted node **without any cloud account login** punch direct LAN / IPv6 / WAN UDP P2P links first ( Make sure both **`<port>/tcp` and `<port>/udp`** are open in your firewall) and fall back seamlessly to relay forwarding on strict Symmetric CGNAT.
 - **Dual-Channel Zero-Copy Transport**: Supports simultaneous separated control (`/v1/relay/{id}`) and media (`/v1/relay/{id}__media`) WebSocket lanes with `8 MiB` socket buffers, `TCP_NODELAY`, Linux BBR tuning, and the `KRP-UDP` datagram fast-path.
-- **Dual Operating Modes (Private Self-Hosted & Community Contributed Pool)**: Run completely air-gapped with a shared `--key` (unlimited bandwidth/sessions, zero cloud telemetry), or pass `--enroll-token` from `control-remote.kukuvm.com` to join the community-contributed relay pool with HMAC-SHA256 per-session tickets, JTI anti-replay, and **physically zero remote self-update code**.
+- **Dual Operating Modes (Private Self-Hosted & Community Contributed Pool)**: Run completely air-gapped with a shared `--key` (unlimited bandwidth/sessions, zero cloud telemetry, **`auto_update_enabled = false` strictly OFF by default**), or pass `--enroll-token` from `control-remote.kukuvm.com` to join the community-contributed relay pool with HMAC-SHA256 per-session tickets, JTI anti-replay, and **zero-server-trust dual-Ed25519 signed auto-update** (enabled by default in Contributed Mode using both the Cloud Authority signature and an air-gapped offline cold release key, with session-aware graceful drain, 2-strike automatic rollback, and full owner sovereignty to lock OFF via `--no-auto-update` / `RELAY_AUTO_UPDATE=false` or toggle in Control Center).
 - **NAT & Reverse-Proxy Ready**: Native `--port` and `--public-port` support for NAT VPS environments, plus opt-in `--trust-proxy` for local reverse proxies.
 
 ---
@@ -42,7 +42,7 @@ curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/inst
 # NAT VPS mapping (internal port 21080 mapped from external port 52180)
 curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 21080 --public-port 52180 --systemd
 
-# Mode B: Join (or switch into) Community Contributed Pool Mode via single-use token
+# Mode B: Join (or switch into) Community Contributed Pool Mode via single-use token (dual-signed auto-update ON by default; add --no-auto-update to lock OFF)
 curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 17690 --enroll-token <ENROLL_TOKEN> --systemd
 
 # Switch back in-place from Contributed Mode -> Private Self-Hosted Mode (archives contributed state cleanly)
@@ -83,9 +83,10 @@ curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/dock
 
 ---
 
-## Upgrading (Manual Only)
+## Upgrading (Self-Hosted Manual & Contributed Dual-Signed Auto-Update)
 
-`kuku-relay` never updates itself automatically in the background. Upgrades happen strictly when initiated by the server administrator, verifying the GitHub Release `.sha256` checksum and preserving existing ports and Access Keys:
+- **Private Self-Hosted Mode (`auto_update_enabled = false`)**: Never performs background update checks or outbound cloud requests. Upgrades happen strictly when initiated by the server administrator via `upgrade.sh`.
+- **Community Contributed Mode (`auto_update_enabled = true` by default)**: Verifies BOTH the Cloud Authority Ed25519 signature and the hardcoded Air-Gapped Offline Cold Release Ed25519 signature (`OFFICIAL_OFFLINE_RELEASE_PUBKEY_HEX`), pins DNS per hop against SSRF, drains active sessions gracefully, and automatically rolls back to `.prev` on 2 consecutive startup failures. Pass `--no-auto-update` (or `RELAY_AUTO_UPDATE=false`) to lock auto-update OFF locally at any time.
 
 ```bash
 # Check installed version vs latest GitHub Release (no changes made)
@@ -115,6 +116,8 @@ RELAY_PORT=17690 KUKU_RELAY_KEY=your-saved-key bash scripts/docker-start.sh --up
 | `--enroll-token` / `KUKU_ENROLL_TOKEN` | Single-use enrollment token to join Community Contributed Pool (alias: `KUKU_ENROLLMENT_TOKEN`) | Unset (Private Self-Hosted Mode) |
 | `--cloud-url` / `KUKU_CLOUD_URL` | HTTPS control plane URL used with `--enroll-token` (alias: `KUKU_CLOUD_BASE_URL`) | `https://control-remote.kukuvm.com` |
 | `--state-file` / `RELAY_STATE_FILE` | Atomic `0600` credentials persistence file path in Contributed Mode | `./kuku-relay-contributed.json` |
+| `--auto-update[=BOOL]` / `RELAY_AUTO_UPDATE` | Enable or disable dual-signed auto-update in Contributed Mode (`false` in Self-Hosted Mode) | `true` (Contributed) / `false` (Self-Hosted) |
+| `--no-auto-update` | Permanently lock auto-update OFF locally (`local_auto_update_locked_off = true`) | `false` |
 | `--public-ip` / `RELAY_PUBLIC_IP` | Public IP or domain shown in startup summary | Auto-detected outbound IP |
 | `--pubkey` / `KUKU_RELAY_PUBKEY` | Optional 64-hex Ed25519 public key fingerprint | Unset |
 | `--max-sessions` / `RELAY_MAX_SESSIONS` | Optional concurrent session ceiling (`0` = unlimited) | `0` (Unlimited) |

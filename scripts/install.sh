@@ -17,6 +17,8 @@ SYSTEMD_MODE=0
 LOCAL_ONLY=0
 BUILD_FROM_SOURCE=0
 CLI_SELF_HOSTED=0
+CLI_NO_AUTO_UPDATE=0
+CLI_AUTO_UPDATE_EXPLICIT=0
 SAVE_ENV_PATH=""
 CLI_PORT=""
 CLI_PUBLIC_PORT=""
@@ -34,6 +36,8 @@ while [[ $# -gt 0 ]]; do
     --enroll-token) CLI_ENROLL_TOKEN="${2:-}"; shift 2 ;;
     --cloud-url) CLI_CLOUD_URL="${2:-}"; shift 2 ;;
     --self-hosted) CLI_SELF_HOSTED=1; shift ;;
+    --no-auto-update) CLI_NO_AUTO_UPDATE=1; CLI_AUTO_UPDATE_EXPLICIT=1; shift ;;
+    --auto-update) CLI_NO_AUTO_UPDATE=0; CLI_AUTO_UPDATE_EXPLICIT=1; shift ;;
     --daemon|-d) DAEMON_MODE=1; shift ;;
     --systemd) SYSTEMD_MODE=1; shift ;;
     --local) LOCAL_ONLY=1; shift ;;
@@ -55,6 +59,8 @@ Options:
   --key, -k <ACCESS_KEY>     Shared Access Key >= 8 chars for Self-Hosted Mode (default: auto-generated)
   --enroll-token <TOKEN>     Single-use enrollment token to run/switch into Community Contributed Mode
   --cloud-url <URL>          Control plane URL for --enroll-token (default: https://control-remote.kukuvm.com)
+  --no-auto-update           Lock auto-update OFF locally (sets RELAY_AUTO_UPDATE=false & root-owned read-only bin dir)
+  --auto-update              Re-enable dual-signed auto-update in Community Contributed Mode (default in Contributed Mode)
   --systemd                  Install/update hardened non-root systemd service (/etc/kuku-relay/kuku-relay.env)
   --daemon, -d               Start in background via nohup and print configuration
   --local                    Prefer local LAN IP instead of querying public IP
@@ -300,6 +306,7 @@ SAVED_PUBLIC_IP=""
 SAVED_KEY=""
 SAVED_ENROLL_TOKEN=""
 SAVED_CLOUD_URL=""
+SAVED_AUTO_UPDATE=""
 
 load_env_file_safe() {
   local env_file="$1"
@@ -318,6 +325,7 @@ load_env_file_safe() {
       RELAY_PORT) SAVED_PORT="$val" ;;
       RELAY_PUBLIC_PORT) SAVED_PUBLIC_PORT="$val" ;;
       RELAY_PUBLIC_IP) SAVED_PUBLIC_IP="$val" ;;
+      RELAY_AUTO_UPDATE) SAVED_AUTO_UPDATE="$val" ;;
       KUKU_RELAY_KEY|SELF_HOSTED_ACCESS_KEY) [[ -z "$SAVED_KEY" ]] && SAVED_KEY="$val" ;;
       KUKU_ENROLL_TOKEN|KUKU_ENROLLMENT_TOKEN) [[ -z "$SAVED_ENROLL_TOKEN" ]] && SAVED_ENROLL_TOKEN="$val" ;;
       KUKU_CLOUD_URL|KUKU_CLOUD_BASE_URL) [[ -z "$SAVED_CLOUD_URL" ]] && SAVED_CLOUD_URL="$val" ;;
@@ -336,6 +344,7 @@ if [[ "$BUILD_FROM_SOURCE" -eq 1 ]]; then
   BIN_PATH="${REPO_ROOT}/target/release/kuku-relay"
 else
   for candidate in \
+    "/opt/kuku-relay/bin/kuku-relay" \
     "/usr/local/bin/kuku-relay" \
     "$(command -v kuku-relay 2>/dev/null || true)" \
     "${HOME}/.local/bin/kuku-relay"; do
@@ -356,13 +365,18 @@ else
       exit 1
     fi
     if [[ "$SYSTEMD_MODE" -eq 1 || "$(id -u)" -eq 0 ]]; then
-      INSTALL_DIR="/usr/local/bin"
+      INSTALL_DIR="/opt/kuku-relay/bin"
+      mkdir -p /opt/kuku-relay "$INSTALL_DIR" /usr/local/bin
+      chmod 0755 /opt/kuku-relay "$INSTALL_DIR"
+      BIN_PATH="${INSTALL_DIR}/kuku-relay"
+      download_verified_binary "$PLAT" "$BIN_PATH"
+      ln -sfn /opt/kuku-relay/bin/kuku-relay /usr/local/bin/kuku-relay
     else
       INSTALL_DIR="${HOME}/.local/bin"
+      mkdir -p "$INSTALL_DIR"
+      BIN_PATH="${INSTALL_DIR}/kuku-relay"
+      download_verified_binary "$PLAT" "$BIN_PATH"
     fi
-    mkdir -p "$INSTALL_DIR"
-    BIN_PATH="${INSTALL_DIR}/kuku-relay"
-    download_verified_binary "$PLAT" "$BIN_PATH"
   fi
 fi
 
@@ -397,6 +411,19 @@ elif [[ -n "$CLI_KEY" ]]; then
 elif [[ "$SYSTEMD_MODE" -eq 1 ]] && { [[ -f "/var/lib/kuku-relay/contributed-state.json" ]] || [[ "$SAVED_MODE" == "contributed" ]] || [[ -n "$SAVED_ENROLL_TOKEN" ]]; }; then
   TARGET_MODE="contributed"
   ENROLL_TOKEN="$SAVED_ENROLL_TOKEN"
+fi
+
+ENV_AUTO_UPDATE="$(printf '%s' "${RELAY_AUTO_UPDATE:-}" | tr '[:upper:]' '[:lower:]')"
+SAVED_AUTO_UPDATE_LC="$(printf '%s' "${SAVED_AUTO_UPDATE:-}" | tr '[:upper:]' '[:lower:]')"
+NO_AUTO_UPDATE=0
+if [[ "$CLI_NO_AUTO_UPDATE" -eq 1 ]]; then
+  NO_AUTO_UPDATE=1
+elif [[ "$CLI_AUTO_UPDATE_EXPLICIT" -eq 1 ]]; then
+  NO_AUTO_UPDATE=0
+elif [[ "$ENV_AUTO_UPDATE" == "false" || "$ENV_AUTO_UPDATE" == "0" || "$ENV_AUTO_UPDATE" == "no" || "$ENV_AUTO_UPDATE" == "off" ]]; then
+  NO_AUTO_UPDATE=1
+elif [[ "$TARGET_MODE" == "contributed" && -z "$REQ_ENROLL_TOKEN" && ( "$SAVED_AUTO_UPDATE_LC" == "false" || "$SAVED_AUTO_UPDATE_LC" == "0" || "$SAVED_AUTO_UPDATE_LC" == "no" || "$SAVED_AUTO_UPDATE_LC" == "off" ) ]]; then
+  NO_AUTO_UPDATE=1
 fi
 
 PORT="${CLI_PORT:-${RELAY_PORT:-${SAVED_PORT:-$(pick_random_high_port)}}}"
@@ -447,6 +474,9 @@ EOF
     if [[ -n "$ENROLL_TOKEN" ]]; then
       printf 'KUKU_ENROLL_TOKEN=%s\n' "$ENROLL_TOKEN" >> "$tmp_env"
     fi
+    if [[ "$NO_AUTO_UPDATE" -eq 1 ]]; then
+      printf 'RELAY_AUTO_UPDATE=false\n' >> "$tmp_env"
+    fi
   else
     cat > "$tmp_env" <<EOF
 RELAY_MODE=self-hosted
@@ -456,6 +486,9 @@ RELAY_PUBLIC_PORT=${PUBLIC_PORT}
 RELAY_PUBLIC_IP=${PUBLIC_IP}
 KUKU_RELAY_KEY=${ACCESS_KEY}
 EOF
+    if [[ "$NO_AUTO_UPDATE" -eq 1 ]]; then
+      printf 'RELAY_AUTO_UPDATE=false\n' >> "$tmp_env"
+    fi
   fi
   chmod 0600 "$tmp_env"
   mv -f "$tmp_env" "$target"
@@ -471,18 +504,37 @@ if [[ "$SYSTEMD_MODE" -eq 1 ]]; then
     echo "ERROR: --systemd requires root privileges (sudo)." >&2
     exit 1
   fi
-  if [[ "$BIN_PATH" != "/usr/local/bin/kuku-relay" ]]; then
-    install -m 0755 -o root -g root "$BIN_PATH" /usr/local/bin/kuku-relay
-    BIN_PATH="/usr/local/bin/kuku-relay"
-  else
-    chown root:root /usr/local/bin/kuku-relay 2>/dev/null || true
-    chmod 0755 /usr/local/bin/kuku-relay
-  fi
 
   if ! id -u kuku-relay >/dev/null 2>&1; then
     NOLOGIN_SHELL="$(command -v nologin || echo /usr/sbin/nologin)"
     [[ -x "$NOLOGIN_SHELL" ]] || NOLOGIN_SHELL="/bin/false"
     useradd --system --user-group --no-create-home --home-dir /var/lib/kuku-relay --shell "$NOLOGIN_SHELL" kuku-relay
+  fi
+
+  install -d -m 0755 -o root -g root /opt/kuku-relay
+  install -d -m 0755 /opt/kuku-relay/bin
+  REAL_SRC="$(readlink -f "$BIN_PATH" 2>/dev/null || printf '%s' "$BIN_PATH")"
+  if [[ "$REAL_SRC" != "/opt/kuku-relay/bin/kuku-relay" ]]; then
+    cp -f "$REAL_SRC" /opt/kuku-relay/bin/.kuku-relay.install.tmp
+    chmod 0755 /opt/kuku-relay/bin/.kuku-relay.install.tmp
+    mv -f /opt/kuku-relay/bin/.kuku-relay.install.tmp /opt/kuku-relay/bin/kuku-relay
+  fi
+  BIN_PATH="/opt/kuku-relay/bin/kuku-relay"
+  mkdir -p /usr/local/bin
+  ln -sfn /opt/kuku-relay/bin/kuku-relay /usr/local/bin/kuku-relay
+
+  if [[ "$TARGET_MODE" == "contributed" && "$NO_AUTO_UPDATE" -eq 0 ]]; then
+    chown -R kuku-relay:kuku-relay /opt/kuku-relay/bin
+    chmod 0750 /opt/kuku-relay/bin
+    chmod 0755 /opt/kuku-relay/bin/kuku-relay
+    SYSTEMD_RW_PATHS="/var/lib/kuku-relay /opt/kuku-relay/bin"
+  else
+    chown root:root /opt/kuku-relay/bin /opt/kuku-relay/bin/kuku-relay
+    if [[ -f /opt/kuku-relay/bin/kuku-relay.prev ]]; then
+      chown root:root /opt/kuku-relay/bin/kuku-relay.prev
+    fi
+    chmod 0755 /opt/kuku-relay/bin /opt/kuku-relay/bin/kuku-relay
+    SYSTEMD_RW_PATHS="/var/lib/kuku-relay"
   fi
 
   install -d -m 0750 -o kuku-relay -g kuku-relay /var/lib/kuku-relay
@@ -521,7 +573,7 @@ if [[ "$SYSTEMD_MODE" -eq 1 ]]; then
 
   write_env_file "/etc/kuku-relay/kuku-relay.env"
 
-  cat > /etc/systemd/system/kuku-relay.service <<'EOF'
+  cat > /etc/systemd/system/kuku-relay.service <<EOF
 [Unit]
 Description=KuKu Relay High-Performance Dual-Channel Server
 After=network-online.target
@@ -533,8 +585,8 @@ User=kuku-relay
 Group=kuku-relay
 WorkingDirectory=/var/lib/kuku-relay
 EnvironmentFile=/etc/kuku-relay/kuku-relay.env
-ExecStart=/usr/local/bin/kuku-relay
-Restart=on-failure
+ExecStart=/opt/kuku-relay/bin/kuku-relay
+Restart=always
 RestartSec=3
 UMask=0077
 NoNewPrivileges=yes
@@ -543,7 +595,7 @@ ProtectSystem=strict
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
-ReadWritePaths=/var/lib/kuku-relay
+ReadWritePaths=${SYSTEMD_RW_PATHS}
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 LimitNOFILE=1048576
@@ -577,6 +629,10 @@ export RELAY_PUBLIC_PORT="$PUBLIC_PORT"
 export RELAY_PUBLIC_IP="$PUBLIC_IP"
 
 CMD_ARGS=(--port "$PORT" --public-port "$PUBLIC_PORT" --public-ip "$PUBLIC_IP")
+if [[ "$NO_AUTO_UPDATE" -eq 1 ]]; then
+  export RELAY_AUTO_UPDATE="false"
+  CMD_ARGS+=(--no-auto-update)
+fi
 if [[ "$TARGET_MODE" == "contributed" ]]; then
   export RELAY_MODE="contributed"
   export KUKU_CLOUD_URL="$CLOUD_URL"

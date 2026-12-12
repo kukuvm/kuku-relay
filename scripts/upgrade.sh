@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Manual upgrade utility for kuku-relay.
-# Upgrades are strictly user-initiated; kuku-relay never updates itself in the background.
+# Manual upgrade & layout migration utility for kuku-relay.
 # Automatically falls back to official mirror (https://downloads.kukuvm.com/kuku-relay)
 # when GitHub API / Releases returns 404 or is unreachable, enforces 64-hex SHA-256
-# verification, and preserves both Self-Hosted and Contributed configurations on restart.
+# verification, migrates legacy /usr/local/bin/kuku-relay installs to /opt/kuku-relay/bin/kuku-relay
+# (+ /usr/local/bin/kuku-relay symlink & systemd ReadWritePaths), and preserves configurations.
 
 REPO_SLUG="${KUKU_RELAY_REPO:-kukuvm/kuku-relay}"
 MIRROR_BASE="${KUKU_RELAY_MIRROR:-https://downloads.kukuvm.com/kuku-relay}"
@@ -81,6 +81,7 @@ fi
 BIN_PATH="$CLI_BIN_PATH"
 if [[ -z "$BIN_PATH" ]]; then
   for candidate in \
+    "/opt/kuku-relay/bin/kuku-relay" \
     "/usr/local/bin/kuku-relay" \
     "$(command -v kuku-relay 2>/dev/null || true)" \
     "${HOME}/.local/bin/kuku-relay"; do
@@ -92,11 +93,89 @@ if [[ -z "$BIN_PATH" ]]; then
 fi
 if [[ -z "$BIN_PATH" ]]; then
   if [[ "$(id -u)" -eq 0 ]]; then
-    BIN_PATH="/usr/local/bin/kuku-relay"
+    BIN_PATH="/opt/kuku-relay/bin/kuku-relay"
   else
     BIN_PATH="${HOME}/.local/bin/kuku-relay"
   fi
 fi
+
+TARGET_INSTALL_BIN="$BIN_PATH"
+NEEDS_LAYOUT_MIGRATION=0
+if [[ -z "$CLI_BIN_PATH" && "$(id -u)" -eq 0 ]]; then
+  TARGET_INSTALL_BIN="/opt/kuku-relay/bin/kuku-relay"
+  if [[ ! -x "/opt/kuku-relay/bin/kuku-relay" || ! -L "/usr/local/bin/kuku-relay" ]]; then
+    NEEDS_LAYOUT_MIGRATION=1
+  elif [[ -f /etc/systemd/system/kuku-relay.service ]] && grep -Eq 'ExecStart=/usr/local/bin/kuku-relay|Restart=on-failure' /etc/systemd/system/kuku-relay.service 2>/dev/null; then
+    NEEDS_LAYOUT_MIGRATION=1
+  fi
+fi
+
+sync_root_layout_and_systemd() {
+  [[ -z "$CLI_BIN_PATH" && "$(id -u)" -eq 0 ]] || return 0
+  local saved_mode="" saved_auto="" env_file="" line key val
+  for cand_env in /etc/kuku-relay/kuku-relay.env /etc/kuku-relay/relay.env; do
+    if [[ -f "$cand_env" ]]; then
+      env_file="$cand_env"
+      break
+    fi
+  done
+  if [[ -n "$env_file" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      [[ -z "$line" || "$line" =~ ^[[:space:]]*# || "$line" != *=* ]] && continue
+      key="${line%%=*}"
+      val="${line#*=}"
+      key="${key#"${key%%[![:space:]]*}"}"
+      key="${key%"${key##*[![:space:]]}"}"
+      case "$key" in
+        RELAY_MODE) saved_mode="$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')" ;;
+        RELAY_AUTO_UPDATE) saved_auto="$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')" ;;
+      esac
+    done < "$env_file"
+  fi
+
+  local is_contributed=0 auto_locked_off=0 rw_paths="/var/lib/kuku-relay"
+  if [[ "$saved_mode" == "contributed" ]] || { [[ "$saved_mode" != "self-hosted" && "$saved_mode" != "self_hosted" ]] && [[ -f /var/lib/kuku-relay/contributed-state.json ]]; }; then
+    is_contributed=1
+  fi
+  if [[ "$saved_auto" == "false" || "$saved_auto" == "0" || "$saved_auto" == "no" || "$saved_auto" == "off" ]]; then
+    auto_locked_off=1
+  fi
+
+  install -d -m 0755 -o root -g root /opt/kuku-relay
+  install -d -m 0755 /opt/kuku-relay/bin
+  mkdir -p /usr/local/bin
+  ln -sfn /opt/kuku-relay/bin/kuku-relay /usr/local/bin/kuku-relay
+
+  if [[ "$is_contributed" -eq 1 && "$auto_locked_off" -eq 0 ]] && id -u kuku-relay >/dev/null 2>&1; then
+    chown -R kuku-relay:kuku-relay /opt/kuku-relay/bin
+    chmod 0750 /opt/kuku-relay/bin
+    chmod 0755 /opt/kuku-relay/bin/kuku-relay
+    rw_paths="/var/lib/kuku-relay /opt/kuku-relay/bin"
+  else
+    chown root:root /opt/kuku-relay/bin /opt/kuku-relay/bin/kuku-relay
+    if [[ -f /opt/kuku-relay/bin/kuku-relay.prev ]]; then
+      chown root:root /opt/kuku-relay/bin/kuku-relay.prev
+    fi
+    chmod 0755 /opt/kuku-relay/bin /opt/kuku-relay/bin/kuku-relay
+    rw_paths="/var/lib/kuku-relay"
+  fi
+
+  if [[ -f /etc/systemd/system/kuku-relay.service ]]; then
+    local tmp_svc
+    tmp_svc="$(mktemp /etc/systemd/system/.kuku-relay.service.XXXXXX)"
+    sed \
+      -e 's|^ExecStart=.*|ExecStart=/opt/kuku-relay/bin/kuku-relay|' \
+      -e 's|^Restart=on-failure$|Restart=always|' \
+      -e "s|^ReadWritePaths=.*|ReadWritePaths=${rw_paths}|" \
+      /etc/systemd/system/kuku-relay.service > "$tmp_svc"
+    chmod 0644 "$tmp_svc"
+    mv -f "$tmp_svc" /etc/systemd/system/kuku-relay.service
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl daemon-reload 2>/dev/null || true
+    fi
+  fi
+}
 
 CURRENT_VER="not-installed"
 CURRENT_SHA=""
@@ -274,6 +353,22 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
 fi
 
 if [[ -n "$CURRENT_SHA" && "$CURRENT_SHA" == "$EXP_SHA" ]]; then
+  if [[ "$NEEDS_LAYOUT_MIGRATION" -eq 1 ]]; then
+    echo "Migrating existing kuku-relay (${CURRENT_VER}) to /opt/kuku-relay/bin/kuku-relay + /usr/local/bin/kuku-relay symlink..."
+    install -d -m 0755 /opt/kuku-relay /opt/kuku-relay/bin
+    REAL_EXISTING="$(readlink -f "$BIN_PATH" 2>/dev/null || printf '%s' "$BIN_PATH")"
+    if [[ "$REAL_EXISTING" != "/opt/kuku-relay/bin/kuku-relay" ]]; then
+      cp -f "$REAL_EXISTING" /opt/kuku-relay/bin/.kuku-relay.mig.tmp
+      chmod 0755 /opt/kuku-relay/bin/.kuku-relay.mig.tmp
+      mv -f /opt/kuku-relay/bin/.kuku-relay.mig.tmp /opt/kuku-relay/bin/kuku-relay
+    fi
+    sync_root_layout_and_systemd
+    if [[ "$NO_RESTART" -eq 0 ]] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet kuku-relay.service 2>/dev/null; then
+      systemctl restart kuku-relay.service
+    fi
+    echo "Migration complete (/opt/kuku-relay/bin/kuku-relay)."
+    exit 0
+  fi
   echo "kuku-relay binary SHA-256 (${CURRENT_SHA}) is already up to date. Nothing to do."
   exit 0
 fi
@@ -286,7 +381,7 @@ if [[ -n "$CLEAN_REMOTE_VER" && "$CURRENT_VER" == "$CLEAN_REMOTE_VER" && -z "$CU
   exit 0
 fi
 
-BIN_DIR="$(dirname "$BIN_PATH")"
+BIN_DIR="$(dirname "$TARGET_INSTALL_BIN")"
 mkdir -p "$BIN_DIR"
 if [[ ! -w "$BIN_DIR" ]]; then
   echo "ERROR: No write permission to ${BIN_DIR}. Please re-run with sudo." >&2
@@ -305,12 +400,15 @@ fi
 
 chmod 0755 "$TMP_BIN"
 NEW_VER_CHECK="$("$TMP_BIN" --version | awk '{print $2}')"
-if [[ -x "$BIN_PATH" ]]; then
-  cp -f "$BIN_PATH" "${BIN_PATH}.bak"
+if [[ -x "$TARGET_INSTALL_BIN" ]]; then
+  cp -f "$TARGET_INSTALL_BIN" "${TARGET_INSTALL_BIN}.prev"
+elif [[ -x "$BIN_PATH" && ! -L "$BIN_PATH" ]]; then
+  cp -f "$BIN_PATH" "${TARGET_INSTALL_BIN}.prev"
 fi
-mv -f "$TMP_BIN" "$BIN_PATH"
+mv -f "$TMP_BIN" "$TARGET_INSTALL_BIN"
 TMP_BIN=""
-echo "Verified SHA-256 (${ACT_SHA}) and installed kuku-relay ${NEW_VER_CHECK} -> ${BIN_PATH}"
+sync_root_layout_and_systemd
+echo "Verified SHA-256 (${ACT_SHA}) and installed kuku-relay ${NEW_VER_CHECK} -> ${TARGET_INSTALL_BIN}"
 
 if [[ "$NO_RESTART" -eq 1 ]]; then
   echo "Skipping restart (--no-restart). Existing configuration and state preserved."

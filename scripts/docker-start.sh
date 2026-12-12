@@ -11,6 +11,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." 2>/dev/null && pwd || pwd)"
 USE_PULL=0
 LOCAL_ONLY=0
 CLI_SELF_HOSTED=0
+CLI_NO_AUTO_UPDATE=0
 CLI_PORT=""
 CLI_PUBLIC_PORT=""
 CLI_PUBLIC_IP=""
@@ -27,6 +28,7 @@ while [[ $# -gt 0 ]]; do
     --enroll-token) CLI_ENROLL_TOKEN="${2:-}"; shift 2 ;;
     --cloud-url) CLI_CLOUD_URL="${2:-}"; shift 2 ;;
     --self-hosted) CLI_SELF_HOSTED=1; shift ;;
+    --no-auto-update) CLI_NO_AUTO_UPDATE=1; shift ;;
     --pull|--upgrade) USE_PULL=1; shift ;;
     --local) LOCAL_ONLY=1; shift ;;
     --help|-h)
@@ -41,6 +43,7 @@ Options:
   --key, -k <ACCESS_KEY>     Shared Access Key >= 8 chars for Self-Hosted Mode (default: auto-generated)
   --enroll-token <TOKEN>     Single-use enrollment token for Community Contributed Mode (-v kuku-relay-state:/data)
   --cloud-url <URL>          Control plane URL for --enroll-token (default: https://control-remote.kukuvm.com)
+  --no-auto-update           Lock auto-update OFF inside container (-e RELAY_AUTO_UPDATE=false)
   --pull, --upgrade          Manually pull latest image from ghcr.io/kukuvm/kuku-relay:latest
   --local                    Prefer local LAN IP instead of querying public IP
   --help, -h                 Show help
@@ -234,6 +237,9 @@ if [[ "$TARGET_MODE" == "contributed" ]]; then
     -e KUKU_CLOUD_URL="$CLOUD_URL"
     -e RELAY_STATE_FILE=/data/contributed-state.json
   )
+  if [[ "$CLI_NO_AUTO_UPDATE" -eq 1 || "${RELAY_AUTO_UPDATE:-}" == "false" || "${RELAY_AUTO_UPDATE:-}" == "0" ]]; then
+    DOCKER_ARGS+=(-e RELAY_AUTO_UPDATE=false)
+  fi
 else
   ACCESS_KEY="${CLI_KEY:-${KUKU_RELAY_KEY:-${SELF_HOSTED_ACCESS_KEY:-$(generate_key)}}}"
   validate_access_key "$ACCESS_KEY"

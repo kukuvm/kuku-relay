@@ -11,16 +11,33 @@
 //!   pure-HTTPS tunnel endpoints (`/v1/relay-http/{id}/*`), single-port TLS (`wss://` + `https://`),
 //!   and the `KRP-UDP` datagram fast-path.
 
+pub mod ext;
 pub(crate) mod http_relay;
+pub mod updater;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub use ext::{
+    MAX_DIRECTORY_EXT_BYTES, MAX_EXT_ARRAY_LEN, MAX_EXT_DEPTH, MAX_EXT_KEY_LEN,
+    MAX_EXT_KEYS_PER_MAP, MAX_SIGNAL_EXT_BYTES, RelayExtBag, RelayExtPayload,
+};
+pub use updater::{
+    OFFICIAL_OFFLINE_RELEASE_PUBKEY_HEX, PendingRelayUpdate, SignedRelayUpdateManifest,
+    StartupUpdateAction, UpdateRejectReason, evaluate_startup_pending_update, is_newer_semver,
+    promote_pending_update_healthy, verify_signed_update_manifest,
+};
+
+/// Returns the 4-segment `X.Y.Z.BBBB` build version injected at compile time by `build.rs`.
+pub fn relay_build_version() -> &'static str {
+    env!("KUKU_NATIVE_BUILD_VERSION")
+}
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -62,28 +79,24 @@ const DIAG_MAX_BYTES: usize = 32 * 1024 * 1024;
 const CONTRIB_DIAG_MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_JTI_PER_SHARD: usize = 16_384;
 
+pub const MAX_SUBSTREAMS_PER_SESSION: usize = 32;
+
 pub fn split_substream_sid(clean_sid: &str) -> (&str, Option<&str>) {
-    if let Some(base) = clean_sid.strip_suffix("__media")
-        && !base.is_empty()
-    {
-        return (base, Some("media"));
+    if clean_sid.starts_with("__") || clean_sid.ends_with("__") {
+        return (clean_sid, None);
     }
-    if let Some((base, idx_s)) = clean_sid.rsplit_once("__media_")
+    if let Some((base, tag)) = clean_sid.split_once("__")
         && !base.is_empty()
-        && idx_s.parse::<u8>().is_ok_and(|i| i < 16)
+        && !base.ends_with('_')
+        && !tag.is_empty()
+        && tag.len() <= 32
+        && !tag.starts_with('_')
+        && !tag.contains("__")
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        return (base, Some(&clean_sid[base.len() + 2..]));
-    }
-    if let Some(base) = clean_sid.strip_suffix("__raw")
-        && !base.is_empty()
-    {
-        return (base, Some("raw"));
-    }
-    if let Some((base, idx_s)) = clean_sid.rsplit_once("__raw_")
-        && !base.is_empty()
-        && idx_s.parse::<u8>().is_ok_and(|i| i < 16)
-    {
-        return (base, Some(&clean_sid[base.len() + 2..]));
+        return (base, Some(tag));
     }
     (clean_sid, None)
 }
@@ -101,8 +114,13 @@ fn default_contrib_max_bw() -> u32 {
     1_000
 }
 
-/// Credentials for running `kuku-relay` in transparent open-source Community Contributed Mode
-/// (`auto_update_enabled` is permanently absent/false — zero remote binary replacement code!).
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Credentials and persisted update-guard metadata for running `kuku-relay` in transparent
+/// open-source Community Contributed Mode (`auto_update_enabled` defaults to `true`, with full
+/// owner sovereignty to disable via `--no-auto-update`, `RELAY_AUTO_UPDATE=false`, or Control Center).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContributedRelayConfig {
     pub node_id: String,
@@ -115,6 +133,14 @@ pub struct ContributedRelayConfig {
     pub listen_port: u16,
     #[serde(default = "default_contrib_max_bw")]
     pub max_bandwidth_mbps: u32,
+    #[serde(default = "default_true_bool")]
+    pub auto_update_enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blacklisted_update_sha256: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_update: Option<PendingRelayUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_update_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -130,6 +156,12 @@ pub struct RelayConfig {
     /// When `Some`, switches from shared Access Key mode to Community Contributed Pool mode
     /// (HMAC-SHA256 per-session tickets + JTI anti-replay + 5s heartbeat + 15s slice metering).
     pub contributed: Option<ContributedRelayConfig>,
+    /// When `true` (`--no-auto-update` or `RELAY_AUTO_UPDATE=false`), permanently clamps
+    /// `auto_update_enabled = false` for this process and ignores remote Cloud heartbeat toggles.
+    pub local_auto_update_locked_off: bool,
+    /// Optional path to `contributed-state.json` for persisting dynamic `auto_update_enabled`
+    /// toggles and 2-strike rollback metadata.
+    pub state_file_path: Option<PathBuf>,
 }
 
 pub(crate) enum RelayEndpoint {
@@ -253,6 +285,8 @@ pub struct PeerAnnounceRequest {
     pub requires_pin: bool,
     #[serde(default)]
     pub targets: Vec<serde_json::Value>,
+    #[serde(default, flatten, skip_serializing_if = "RelayExtBag::is_empty")]
+    pub ext: RelayExtBag,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -278,6 +312,8 @@ pub struct PeerSummary {
     #[serde(default)]
     pub targets: Vec<serde_json::Value>,
     pub last_seen_ms: u64,
+    #[serde(default, flatten, skip_serializing_if = "RelayExtBag::is_empty")]
+    pub ext: RelayExtBag,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,6 +332,8 @@ pub struct SelfHostedPunchRequest {
     pub session_id: Option<String>,
     #[serde(default)]
     pub controller_addrs: Vec<String>,
+    #[serde(default, flatten, skip_serializing_if = "RelayExtBag::is_empty")]
+    pub ext: RelayExtBag,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -307,6 +345,8 @@ pub struct SelfHostedPunchResponse {
     pub peer: Option<PeerSummary>,
     #[serde(default)]
     pub host_addrs: Vec<String>,
+    #[serde(default, flatten, skip_serializing_if = "RelayExtBag::is_empty")]
+    pub ext: RelayExtBag,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -328,6 +368,8 @@ pub enum SelfHostedSignalEnvelope {
         wan_addrs: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         targets: Option<Vec<serde_json::Value>>,
+        #[serde(default, flatten, skip_serializing_if = "RelayExtBag::is_empty")]
+        ext: RelayExtBag,
     },
     HeartbeatAck {
         server_time_ms: u64,
@@ -337,10 +379,27 @@ pub enum SelfHostedSignalEnvelope {
         session_id: String,
         controller_device_id: String,
         peer_addrs: Vec<String>,
+        #[serde(default, flatten, skip_serializing_if = "RelayExtBag::is_empty")]
+        ext: RelayExtBag,
     },
     PunchHoleReady {
         session_id: String,
         host_addrs: Vec<String>,
+        #[serde(default, flatten, skip_serializing_if = "RelayExtBag::is_empty")]
+        ext: RelayExtBag,
+    },
+    KrpExtension {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_device_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_device_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        schema: String,
+        #[serde(default)]
+        must_understand: bool,
+        #[serde(default)]
+        payload: RelayExtPayload,
     },
     Error {
         code: String,
@@ -353,7 +412,14 @@ struct LiveSignalHost {
     tx: mpsc::Sender<SelfHostedSignalEnvelope>,
 }
 
-type PendingPunchWaiter = (String, u64, oneshot::Sender<Vec<String>>);
+type PendingPunchWaiter = (String, u64, oneshot::Sender<(Vec<String>, RelayExtBag)>);
+
+struct PrimarySubstreamGroup {
+    cancel_tx: watch::Sender<bool>,
+    last_active_ms: u64,
+    primary_alive: bool,
+    substream_sids: HashSet<String>,
+}
 
 struct UdpSessionPair {
     host_bind_mac: [u8; 16],
@@ -381,14 +447,20 @@ pub struct RelayState {
     pub tx_bytes_total: AtomicU64,
     pub udp_migrations_total: AtomicU64,
     pub draining: AtomicBool,
+    pub local_auto_update_locked_off: bool,
+    pub auto_update_enabled: AtomicBool,
+    pub update_in_progress: AtomicBool,
+    pub live_contrib_state: std::sync::Mutex<Option<ContributedRelayConfig>>,
+    pub last_update_status: RwLock<String>,
+    update_exit_tx: watch::Sender<bool>,
+    update_exit_rx: watch::Receiver<bool>,
     pub live_cert_json: RwLock<serde_json::Value>,
     pub started_at: Instant,
     session_shards: Vec<AsyncMutex<HashMap<String, VecDeque<PendingSession>>>>,
     stream_shards: Vec<AsyncMutex<HashMap<String, VecDeque<PendingStreamPipe>>>>,
     pub(crate) http_tunnel_shards:
         Vec<AsyncMutex<HashMap<String, Arc<http_relay::HttpRelayTunnelHub>>>>,
-    #[allow(clippy::type_complexity)]
-    substream_cancel_shards: Vec<RwLock<HashMap<String, (watch::Sender<bool>, u64)>>>,
+    substream_cancel_shards: Vec<RwLock<HashMap<String, PrimarySubstreamGroup>>>,
     udp_shards: Vec<RwLock<HashMap<u64, UdpSessionPair>>>,
     peer_shards: Vec<AsyncMutex<HashMap<String, PeerSummary>>>,
     signal_shards: Vec<RwLock<HashMap<String, LiveSignalHost>>>,
@@ -530,6 +602,25 @@ impl RelayState {
             .map(|_| RwLock::new(HashMap::new()))
             .collect();
 
+        let local_auto_update_locked_off = config.local_auto_update_locked_off;
+        let (initial_auto_update, initial_update_status, live_contrib) =
+            if let Some(ref contrib) = config.contributed {
+                let effective = !local_auto_update_locked_off && contrib.auto_update_enabled;
+                let status = if local_auto_update_locked_off {
+                    "locked_off_local".to_owned()
+                } else if let Some(ref s) = contrib.last_update_status {
+                    s.clone()
+                } else if effective {
+                    "idle_up_to_date".to_owned()
+                } else {
+                    "disabled_by_owner".to_owned()
+                };
+                (effective, status, Some(contrib.clone()))
+            } else {
+                (false, "disabled_self_hosted".to_owned(), None)
+            };
+        let (update_exit_tx, update_exit_rx) = watch::channel(false);
+
         let state = Arc::new(Self {
             config,
             expected_key: clean_key,
@@ -542,6 +633,13 @@ impl RelayState {
             tx_bytes_total: AtomicU64::new(0),
             udp_migrations_total: AtomicU64::new(0),
             draining: AtomicBool::new(false),
+            local_auto_update_locked_off,
+            auto_update_enabled: AtomicBool::new(initial_auto_update),
+            update_in_progress: AtomicBool::new(false),
+            live_contrib_state: std::sync::Mutex::new(live_contrib),
+            last_update_status: RwLock::new(initial_update_status),
+            update_exit_tx,
+            update_exit_rx,
             live_cert_json: RwLock::new(initial_cert_json),
             started_at: Instant::now(),
             session_shards,
@@ -627,40 +725,159 @@ impl RelayState {
         }
     }
 
+    pub fn effective_auto_update_enabled(&self) -> bool {
+        self.config.contributed.is_some()
+            && !self.local_auto_update_locked_off
+            && self.auto_update_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn last_update_status_string(&self) -> String {
+        self.last_update_status
+            .read()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_last_update_status(&self, status: impl Into<String>) {
+        let s = status.into();
+        if let Ok(mut wg) = self.last_update_status.write() {
+            *wg = s.clone();
+        }
+        if let Ok(mut cg) = self.live_contrib_state.lock()
+            && let Some(ref mut cfg) = *cg
+        {
+            cfg.last_update_status = Some(s);
+        }
+    }
+
+    pub fn persist_live_contributed_state(&self) {
+        let Some(ref path) = self.config.state_file_path else {
+            return;
+        };
+        let snapshot = self
+            .live_contrib_state
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(ref cfg) = snapshot {
+            let _ = save_contributed_credentials(path, cfg);
+        }
+    }
+
+    pub fn mark_pending_update_healthy(&self) {
+        let mut promoted: Option<ContributedRelayConfig> = None;
+        if let Ok(mut cg) = self.live_contrib_state.lock()
+            && let Some(ref mut cfg) = *cg
+            && let Some(new_status) =
+                updater::promote_pending_update_healthy(cfg, relay_build_version())
+        {
+            if let Ok(mut wg) = self.last_update_status.write() {
+                *wg = new_status;
+            }
+            promoted = Some(cfg.clone());
+        }
+        if let (Some(path), Some(cfg)) = (self.config.state_file_path.as_deref(), promoted.as_ref())
+        {
+            let _ = save_contributed_credentials(path, cfg);
+        }
+    }
+
+    pub async fn wait_for_update_exit(&self) {
+        let mut rx = self.update_exit_rx.clone();
+        if *rx.borrow() {
+            return;
+        }
+        let _ = rx.changed().await;
+    }
+
+    pub(crate) fn trigger_update_exit(&self) {
+        let _ = self.update_exit_tx.send(true);
+    }
+
     fn ensure_primary_shutdown_token(&self, primary_sid: &str) {
         let sidx = hash_shard(primary_sid, SESSION_SHARDS);
+        let now = now_epoch_ms();
         if let Ok(mut g) = self.substream_cancel_shards[sidx].write() {
-            g.entry(primary_sid.to_owned())
-                .or_insert_with(|| (watch::channel(false).0, now_epoch_ms()));
+            let grp = g
+                .entry(primary_sid.to_owned())
+                .or_insert_with(|| PrimarySubstreamGroup {
+                    cancel_tx: watch::channel(false).0,
+                    last_active_ms: now,
+                    primary_alive: true,
+                    substream_sids: HashSet::new(),
+                });
+            grp.primary_alive = true;
+            grp.last_active_ms = now;
         }
+    }
+
+    pub(crate) fn try_register_substream(&self, base_sid: &str, full_substream_sid: &str) -> bool {
+        let sidx = hash_shard(base_sid, SESSION_SHARDS);
+        let now = now_epoch_ms();
+        let Ok(mut g) = self.substream_cancel_shards[sidx].write() else {
+            return false;
+        };
+        if g.len() >= 8192 {
+            g.retain(|_, grp| {
+                grp.primary_alive
+                    || grp.cancel_tx.receiver_count() > 0
+                    || now.saturating_sub(grp.last_active_ms) < PENDING_SESSION_TTL_MS
+            });
+        }
+        let grp = g
+            .entry(base_sid.to_owned())
+            .or_insert_with(|| PrimarySubstreamGroup {
+                cancel_tx: watch::channel(false).0,
+                last_active_ms: now,
+                primary_alive: false,
+                substream_sids: HashSet::new(),
+            });
+        grp.last_active_ms = now;
+        if grp.substream_sids.contains(full_substream_sid) {
+            return true;
+        }
+        if grp.substream_sids.len() >= MAX_SUBSTREAMS_PER_SESSION {
+            return false;
+        }
+        grp.substream_sids.insert(full_substream_sid.to_owned());
+        true
     }
 
     fn subscribe_substream_shutdown(&self, base_sid: &str) -> Option<watch::Receiver<bool>> {
         let sidx = hash_shard(base_sid, SESSION_SHARDS);
+        let now = now_epoch_ms();
         let mut g = self.substream_cancel_shards[sidx].write().ok()?;
-        let (tx, _) = g
+        let grp = g
             .entry(base_sid.to_owned())
-            .or_insert_with(|| (watch::channel(false).0, now_epoch_ms()));
-        Some(tx.subscribe())
+            .or_insert_with(|| PrimarySubstreamGroup {
+                cancel_tx: watch::channel(false).0,
+                last_active_ms: now,
+                primary_alive: false,
+                substream_sids: HashSet::new(),
+            });
+        grp.last_active_ms = now;
+        Some(grp.cancel_tx.subscribe())
     }
 
     async fn cleanup_primary_session_substreams(&self, primary_sid: &str) {
         let cancel_sidx = hash_shard(primary_sid, SESSION_SHARDS);
-        let cancel_tx_opt = self.substream_cancel_shards[cancel_sidx]
+        let grp_opt = self.substream_cancel_shards[cancel_sidx]
             .write()
             .ok()
             .and_then(|mut g| g.remove(primary_sid));
-        if let Some((tx, _)) = cancel_tx_opt {
-            let _ = tx.send(true);
+        let mut sub_set: HashSet<String> = HashSet::with_capacity(40);
+        if let Some(grp) = grp_opt {
+            let _ = grp.cancel_tx.send(true);
+            sub_set.extend(grp.substream_sids);
         }
-
-        let mut sub_keys = Vec::with_capacity(34);
-        sub_keys.push(format!("{primary_sid}__media"));
-        sub_keys.push(format!("{primary_sid}__raw"));
+        sub_set.insert(format!("{primary_sid}__media"));
+        sub_set.insert(format!("{primary_sid}__raw"));
         for idx in 0..16u8 {
-            sub_keys.push(format!("{primary_sid}__media_{idx}"));
-            sub_keys.push(format!("{primary_sid}__raw_{idx}"));
+            sub_set.insert(format!("{primary_sid}__media_{idx}"));
+            sub_set.insert(format!("{primary_sid}__raw_{idx}"));
         }
+        let sub_keys: Vec<String> = sub_set.into_iter().collect();
 
         for sub_key in &sub_keys {
             let sidx = hash_shard(sub_key, SESSION_SHARDS);
@@ -737,9 +954,10 @@ fn spawn_maintenance_sweeper(state: Arc<RelayState>) {
                 if let Ok(mut g) = shard.write()
                     && !g.is_empty()
                 {
-                    g.retain(|_, (tx, created_ms)| {
-                        tx.receiver_count() > 0
-                            || now.saturating_sub(*created_ms) < PENDING_SESSION_TTL_MS
+                    g.retain(|_, grp| {
+                        grp.primary_alive
+                            || grp.cancel_tx.receiver_count() > 0
+                            || now.saturating_sub(grp.last_active_ms) < PENDING_SESSION_TTL_MS
                     });
                 }
             }
@@ -952,7 +1170,7 @@ pub fn spawn_udp_relay(
             return;
         }
         let n = pkt.len();
-        if !(28..=1492).contains(&n) || pkt[0..2] != MAGIC {
+        if !(28..=2048).contains(&n) || pkt[0..2] != MAGIC {
             return;
         }
         let kind = pkt[2];
@@ -1026,10 +1244,13 @@ pub fn spawn_udp_relay(
             return;
         }
 
-        // Forward-compatible KRP-UDP datagram forwarding (`0x01..=0x3F`, excluding bind/echo control frames)
-        if kind == 0
-            || kind > 0x3F
-            || matches!(kind, PKT_RELAY_BIND_ACK | PKT_EDGE_ECHO_REQ | PKT_EDGE_ECHO_RESP)
+        // Forward-compatible KRP-UDP datagram forwarding (`0x01..=0xEF`, excluding hop-by-hop
+        // bind/echo control codes `0x05, 0x06, 0x0A, 0x0B`; `0xF0..=0xFF` reserved for hop-by-hop extensions).
+        if !(0x01..=0xEF).contains(&kind)
+            || matches!(
+                kind,
+                PKT_RELAY_BIND | PKT_RELAY_BIND_ACK | PKT_EDGE_ECHO_REQ | PKT_EDGE_ECHO_RESP
+            )
         {
             return;
         }
@@ -1063,7 +1284,7 @@ pub fn spawn_udp_relay(
     }
 
     tokio::spawn(async move {
-        let mut buf = [0u8; 2048];
+        let mut buf = [0u8; 2176];
         let mut echo_win = Instant::now();
         let mut echo_cnt = 0u32;
         loop {
@@ -1430,7 +1651,7 @@ pub async fn enroll_contributed_node(
         "detected_ip": detected_ip.trim(),
         "listen_port": listen_port,
         "node_pubkey_hex": kp.public_key_hex,
-        "binary_version": env!("CARGO_PKG_VERSION"),
+        "binary_version": relay_build_version(),
     });
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
@@ -1494,6 +1715,11 @@ pub async fn enroll_contributed_node(
         .filter(|&p| p > 0)
         .unwrap_or(listen_port);
 
+    let auto_update_enabled = val
+        .get("auto_update_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
     Ok(ContributedRelayConfig {
         node_id,
         authority_pubkey_hex,
@@ -1503,6 +1729,10 @@ pub async fn enroll_contributed_node(
         heartbeat_token,
         listen_port: effective_port,
         max_bandwidth_mbps,
+        auto_update_enabled,
+        blacklisted_update_sha256: Vec::new(),
+        pending_update: None,
+        last_update_status: None,
     })
 }
 
@@ -1646,26 +1876,202 @@ async fn post_contributed_usage_slice(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct ContributedHeartbeatAck {
     #[serde(default)]
     draining: Option<bool>,
     #[serde(default)]
     cert: Option<serde_json::Value>,
+    #[serde(default)]
+    auto_update_enabled: Option<bool>,
+    #[serde(default)]
+    update_manifest: Option<SignedRelayUpdateManifest>,
 }
 
-fn apply_contributed_heartbeat_ack(state: &RelayState, ack: ContributedHeartbeatAck) {
-    if let Some(draining) = ack.draining {
+fn spawn_verified_contributed_auto_update(
+    state: Arc<RelayState>,
+    manifest: SignedRelayUpdateManifest,
+    validated_url: reqwest::Url,
+    target_exe: PathBuf,
+) {
+    tokio::spawn(async move {
+        let clean_ver = updater::normalize_version_str(&manifest.version).to_owned();
+        state.set_last_update_status(format!("downloading_v{clean_ver}"));
+        let state_for_pending = Arc::clone(&state);
+        let swap_res = updater::download_and_stage_atomic_swap(
+            validated_url,
+            &manifest,
+            &target_exe,
+            false,
+            move |pending| {
+                let mut snapshot: Option<ContributedRelayConfig> = None;
+                if let Ok(mut cg) = state_for_pending.live_contrib_state.lock()
+                    && let Some(ref mut cfg) = *cg
+                {
+                    cfg.pending_update = Some(pending);
+                    cfg.last_update_status = Some(format!("staged_v{clean_ver}"));
+                    snapshot = Some(cfg.clone());
+                }
+                if let (Some(path), Some(cfg)) = (
+                    state_for_pending.config.state_file_path.as_deref(),
+                    snapshot.as_ref(),
+                ) {
+                    save_contributed_credentials(path, cfg)?;
+                }
+                Ok(())
+            },
+        )
+        .await;
+
+        let clean_ver = updater::normalize_version_str(&manifest.version).to_owned();
+        if let Err(err) = swap_res {
+            eprintln!("WARN: kuku-relay auto-update to v{clean_ver} aborted: {err}");
+            state.set_last_update_status("download_or_verify_failed");
+            state.update_in_progress.store(false, Ordering::Release);
+            return;
+        }
+
+        state.draining.store(true, Ordering::Release);
+        state.set_last_update_status(format!("draining_for_v{clean_ver}"));
+        state.persist_live_contributed_state();
+
+        if state.active_sessions.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            state.trigger_update_exit();
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            std::process::exit(0);
+        }
+
+        let drain_budget = if manifest.urgent_security {
+            updater::URGENT_DRAIN_TIMEOUT
+        } else {
+            updater::STANDARD_DRAIN_TIMEOUT
+        };
+        let started_drain = Instant::now();
+        while state.active_sessions.load(Ordering::Relaxed) > 0
+            && started_drain.elapsed() < drain_budget
+        {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        state.trigger_update_exit();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        std::process::exit(0);
+    });
+}
+
+fn apply_contributed_heartbeat_ack(state: &Arc<RelayState>, ack: ContributedHeartbeatAck) {
+    if let Some(draining) = ack.draining
+        && !state.update_in_progress.load(Ordering::Acquire)
+    {
         state.draining.store(draining, Ordering::Relaxed);
     }
-    if let Some(cert) = ack.cert.filter(|v| v.is_object())
-        && let Ok(mut wg) = state.live_cert_json.write()
+    if let Some(cert) = ack.cert.filter(|v| v.is_object()) {
+        if let Ok(mut wg) = state.live_cert_json.write() {
+            *wg = cert.clone();
+        }
+        if let Ok(mut cg) = state.live_contrib_state.lock()
+            && let Some(ref mut cfg) = *cg
+        {
+            cfg.cert_json = cert;
+        }
+    }
+
+    if !state.local_auto_update_locked_off
+        && let Some(remote_auto) = ack.auto_update_enabled
     {
-        *wg = cert;
+        let prev = state.auto_update_enabled.swap(remote_auto, Ordering::Relaxed);
+        if prev != remote_auto {
+            if let Ok(mut cg) = state.live_contrib_state.lock()
+                && let Some(ref mut cfg) = *cg
+            {
+                cfg.auto_update_enabled = remote_auto;
+            }
+            state.set_last_update_status(if remote_auto {
+                "idle_up_to_date"
+            } else {
+                "disabled_by_owner"
+            });
+            state.persist_live_contributed_state();
+        }
+    }
+
+    let Some(manifest) = ack.update_manifest else {
+        return;
+    };
+    if !state.effective_auto_update_enabled() || state.update_in_progress.load(Ordering::Acquire) {
+        return;
+    }
+
+    let (authority_pubkey_hex, blacklisted) = state
+        .live_contrib_state
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref().map(|c| {
+                (
+                    c.authority_pubkey_hex.clone(),
+                    c.blacklisted_update_sha256.clone(),
+                )
+            })
+        })
+        .or_else(|| {
+            state.config.contributed.as_ref().map(|c| {
+                (
+                    c.authority_pubkey_hex.clone(),
+                    c.blacklisted_update_sha256.clone(),
+                )
+            })
+        })
+        .unwrap_or_default();
+
+    let expected_arch = updater::current_relay_arch().unwrap_or("");
+    let validated_url = match updater::verify_signed_update_manifest(
+        &manifest,
+        &authority_pubkey_hex,
+        relay_build_version(),
+        expected_arch,
+        &blacklisted,
+        now_epoch_ms(),
+    ) {
+        Ok(url) => url,
+        Err(reason) => {
+            if reason != UpdateRejectReason::NotNewerVersion {
+                state.set_last_update_status(reason.status_code_str());
+            }
+            return;
+        }
+    };
+
+    // Gate 6: Pre-flight binary directory writability probe before fetching a single byte.
+    let Ok(raw_exe) = std::env::current_exe() else {
+        state.set_last_update_status(updater::READ_ONLY_BIN_DIR_STATUS);
+        return;
+    };
+    let target_exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
+    let Some(bin_dir) = target_exe.parent() else {
+        state.set_last_update_status(updater::READ_ONLY_BIN_DIR_STATUS);
+        return;
+    };
+    if !updater::probe_dir_writable(bin_dir) {
+        state.set_last_update_status(updater::READ_ONLY_BIN_DIR_STATUS);
+        return;
+    }
+
+    if state
+        .update_in_progress
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        spawn_verified_contributed_auto_update(
+            Arc::clone(state),
+            manifest,
+            validated_url,
+            target_exe,
+        );
     }
 }
 
-/// Spawns 5s telemetry heartbeat (`auto_update` strictly absent/disabled) + 15s slice usage
+/// Spawns 5s telemetry heartbeat + dual-signature auto-update listener + 15s slice usage
 /// reporting workers when running in Community Contributed Mode.
 pub fn spawn_contributed_cloud_workers(state: Arc<RelayState>, listen_port: u16) {
     let Some(contrib) = state.config.contributed.clone() else {
@@ -1705,7 +2111,7 @@ pub fn spawn_contributed_cloud_workers(state: Arc<RelayState>, listen_port: u16)
                 "mem_pct": 0.0,
                 "uptime_secs": hb_state.started_at.elapsed().as_secs(),
                 "overloaded": overloaded,
-                "binary_version": env!("CARGO_PKG_VERSION"),
+                "binary_version": relay_build_version(),
                 "protocol_version": PROTOCOL_VERSION,
                 "listen_port": listen_port,
                 "arch": std::env::consts::ARCH,
@@ -1715,9 +2121,10 @@ pub fn spawn_contributed_cloud_workers(state: Arc<RelayState>, listen_port: u16)
                 "supports_http_tunnel": true,
                 "tls_enabled": hb_state.is_tls_enabled(),
                 "active_heartbeat_url": hb_cfg.heartbeat_url,
-                "last_update_status": "disabled_contributed_oss",
+                "auto_update_enabled": hb_state.effective_auto_update_enabled(),
+                "local_auto_update_locked_off": hb_state.local_auto_update_locked_off,
+                "last_update_status": hb_state.last_update_status_string(),
             });
-            // Parse only `draining` and `cert`; any `update_manifest` field is strictly ignored.
             if let Ok(resp) = client
                 .post(&hb_cfg.heartbeat_url)
                 .bearer_auth(&hb_cfg.heartbeat_token)
@@ -1725,9 +2132,11 @@ pub fn spawn_contributed_cloud_workers(state: Arc<RelayState>, listen_port: u16)
                 .send()
                 .await
                 && resp.status().is_success()
-                && let Ok(ack) = resp.json::<ContributedHeartbeatAck>().await
             {
-                apply_contributed_heartbeat_ack(&hb_state, ack);
+                hb_state.mark_pending_update_healthy();
+                if let Ok(ack) = resp.json::<ContributedHeartbeatAck>().await {
+                    apply_contributed_heartbeat_ack(&hb_state, ack);
+                }
             }
         }
     });
@@ -2154,8 +2563,10 @@ async fn api_healthz(State(state): State<Arc<RelayState>>) -> Response {
             "node_id": node_id,
             "draining": draining,
             "tls_enabled": tls_enabled,
-            "auto_update_enabled": false,
-            "version": env!("CARGO_PKG_VERSION"),
+            "auto_update_enabled": state.effective_auto_update_enabled(),
+            "local_auto_update_locked_off": state.local_auto_update_locked_off,
+            "last_update_status": state.last_update_status_string(),
+            "version": relay_build_version(),
             "protocol_version": PROTOCOL_VERSION,
             "auth_required": true,
             "server_pubkey_hex": state.config.server_pubkey_hex,
@@ -2352,19 +2763,34 @@ async fn api_whoami(
     .into_response()
 }
 
-fn sanitize_peer_addr_list(raw: Vec<String>, max_items: usize) -> Vec<String> {
+fn is_valid_transport_scheme(scheme: &str) -> bool {
+    let bytes = scheme.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 16
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'.' | b'-'))
+}
+
+pub fn sanitize_peer_addr_list(raw: Vec<String>, max_items: usize) -> Vec<String> {
     let mut out = Vec::with_capacity(raw.len().min(max_items));
     for item in raw {
         if out.len() >= max_items {
             break;
         }
         let trimmed = item.trim();
-        if trimmed.is_empty() || trimmed.len() > 96 {
+        if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(|c| c.is_control()) {
             continue;
         }
-        let (has_udp_prefix, body) = match trimmed.strip_prefix("udp://") {
-            Some(rest) => (true, rest),
-            None => (false, trimmed),
+        let (scheme_opt, body) = match trimmed.split_once("://") {
+            Some((scheme, rest)) => {
+                if !is_valid_transport_scheme(scheme) {
+                    continue;
+                }
+                (Some(scheme), rest)
+            }
+            None => (None, trimmed),
         };
         let Ok(sa) = body.parse::<SocketAddr>() else {
             continue;
@@ -2372,10 +2798,9 @@ fn sanitize_peer_addr_list(raw: Vec<String>, max_items: usize) -> Vec<String> {
         if sa.port() == 0 || sa.ip().is_unspecified() || sa.ip().is_multicast() {
             continue;
         }
-        let canonical = if has_udp_prefix {
-            format!("udp://{sa}")
-        } else {
-            sa.to_string()
+        let canonical = match scheme_opt {
+            Some(scheme) => format!("{scheme}://{sa}"),
+            None => sa.to_string(),
         };
         if !out.contains(&canonical) {
             out.push(canonical);
@@ -2415,6 +2840,9 @@ async fn upsert_self_hosted_peer(
     if req.lan_addrs.len() > 64 || req.wan_addrs.len() > 64 || req.targets.len() > 64 {
         return Err((StatusCode::BAD_REQUEST, "announce payload exceeds bounds"));
     }
+    if let Err(reason) = ext::validate_targets_bounded(&req.targets) {
+        return Err((StatusCode::BAD_REQUEST, reason));
+    }
     let lan_addrs = sanitize_peer_addr_list(req.lan_addrs, 32);
     let mut wan_addrs = sanitize_peer_addr_list(req.wan_addrs, 28);
     if let Some(obs_tcp) = build_observed_tcp_wan_addr(observed_ip, req.krp_port)
@@ -2440,6 +2868,21 @@ async fn upsert_self_hosted_peer(
         }
     };
     let public_key_hex = sanitize_optional_pubkey_hex(req.public_key_hex);
+    let mut ext_bag = req.ext;
+    ext_bag.remove_keys(&[
+        "room_id",
+        "public_key_hex",
+        "display_name",
+        "os_platform",
+        "node_kind",
+        "apk_flavor",
+        "krp_port",
+        "lan_addrs",
+        "wan_addrs",
+        "requires_pin",
+        "targets",
+    ]);
+    ext_bag.clamp_to_directory_budget();
     let now = now_epoch_ms();
 
     let shard = &state.peer_shards[hash_shard(&clean_device, PEER_SHARDS)];
@@ -2447,14 +2890,14 @@ async fn upsert_self_hosted_peer(
     if peers.len() >= 8192 {
         peers.retain(|_, p| now.saturating_sub(p.last_seen_ms) < PEER_TTL_MS);
     }
-    // Preserve recently punched/discovered `udp://` WAN candidates when an older periodic HTTP
-    // `/announce` caller omits `wan_addrs`.
-    if !wan_addrs.iter().any(|a| a.starts_with("udp://"))
+    // Preserve recently punched/discovered scheme-prefixed (`udp://`, `quic://`, etc.) WAN
+    // candidates when an older periodic HTTP `/announce` caller omits `wan_addrs`.
+    if !wan_addrs.iter().any(|a| a.contains("://"))
         && let Some(prev) = peers.get(&clean_device)
         && now.saturating_sub(prev.last_seen_ms) < 25_000
     {
         for prev_wan in &prev.wan_addrs {
-            if prev_wan.starts_with("udp://")
+            if prev_wan.contains("://")
                 && wan_addrs.len() < 32
                 && !wan_addrs.contains(prev_wan)
             {
@@ -2496,6 +2939,7 @@ async fn upsert_self_hosted_peer(
         requires_pin: req.requires_pin,
         targets: req.targets,
         last_seen_ms: now,
+        ext: ext_bag,
     };
     if peers.len() < 8192 || peers.contains_key(&clean_device) {
         peers.insert(clean_device, summary);
@@ -2509,6 +2953,7 @@ async fn refresh_self_hosted_peer_heartbeat(
     lan_addrs: Vec<String>,
     wan_addrs: Vec<String>,
     targets: Option<Vec<serde_json::Value>>,
+    mut ext_opt: RelayExtBag,
     observed_ip: &str,
 ) -> bool {
     let clean_device = device_id.trim();
@@ -2542,8 +2987,25 @@ async fn refresh_self_hosted_peer_heartbeat(
     {
         entry.wan_addrs.push(obs_tcp);
     }
-    if let Some(t) = targets.filter(|v| v.len() <= 64) {
+    if let Some(t) = targets.filter(|v| ext::validate_targets_bounded(v).is_ok()) {
         entry.targets = t;
+    }
+    if !ext_opt.is_empty() {
+        ext_opt.remove_keys(&[
+            "room_id",
+            "public_key_hex",
+            "display_name",
+            "os_platform",
+            "node_kind",
+            "apk_flavor",
+            "krp_port",
+            "lan_addrs",
+            "wan_addrs",
+            "requires_pin",
+            "targets",
+        ]);
+        ext_opt.clamp_to_directory_budget();
+        entry.ext = ext_opt;
     }
     true
 }
@@ -2692,12 +3154,15 @@ async fn api_self_hosted_punch(
                 observed_ip,
                 peer: None,
                 host_addrs: Vec::new(),
+                ext: RelayExtBag::default(),
             }),
         )
             .into_response();
     };
 
     let controller_addrs = sanitize_peer_addr_list(req.controller_addrs, 12);
+    let mut offer_ext = req.ext;
+    offer_ext.remove_keys(&["session_id", "controller_device_id", "peer_addrs"]);
     let ctrl_dev: String = req
         .controller_device_id
         .trim()
@@ -2711,8 +3176,9 @@ async fn api_self_hosted_punch(
 
     let mut punched = false;
     let mut fresh_host_addrs: Vec<String> = Vec::new();
+    let mut response_ext = RelayExtBag::default();
     if let Some(sig_tx) = host_sig_tx
-        && !controller_addrs.is_empty()
+        && (!controller_addrs.is_empty() || !offer_ext.is_empty())
     {
         let base_tag = req
             .session_id
@@ -2722,7 +3188,7 @@ async fn api_self_hosted_punch(
             .unwrap_or("p2p");
         let punch_sid = format!("shp-{base_tag}-{:016x}", rand::rng().next_u64());
         let waiter_sidx = hash_shard(&punch_sid, SESSION_SHARDS);
-        let (tx, rx) = oneshot::channel::<Vec<String>>();
+        let (tx, rx) = oneshot::channel::<(Vec<String>, RelayExtBag)>();
         if let Ok(mut wg) = state.punch_waiter_shards[waiter_sidx].lock() {
             if wg.len() >= 4096 {
                 let now = now_epoch_ms();
@@ -2738,12 +3204,16 @@ async fn api_self_hosted_punch(
                 ctrl_dev
             },
             peer_addrs: controller_addrs,
+            ext: offer_ext,
         };
         if sig_tx.try_send(offer).is_ok()
-            && let Ok(Ok(addrs)) = tokio::time::timeout(Duration::from_millis(520), rx).await
+            && let Ok(Ok((addrs, mut ready_ext))) =
+                tokio::time::timeout(Duration::from_millis(520), rx).await
         {
             punched = true;
             fresh_host_addrs = sanitize_peer_addr_list(addrs, 20);
+            ready_ext.remove_keys(&["peer", "host_addrs"]);
+            response_ext = ready_ext;
         }
         if let Ok(mut wg) = state.punch_waiter_shards[waiter_sidx].lock() {
             wg.remove(&punch_sid);
@@ -2770,6 +3240,7 @@ async fn api_self_hosted_punch(
             observed_ip,
             peer: Some(peer),
             host_addrs,
+            ext: response_ext,
         }),
     )
         .into_response()
@@ -2802,6 +3273,61 @@ async fn ws_self_hosted_signal_upgrade(
         .on_upgrade(move |socket| handle_self_hosted_signal_ws(socket, state, observed_ip))
 }
 
+fn classify_failed_signal_envelope(txt: &str, deser_err: &serde_json::Error) -> Option<SelfHostedSignalEnvelope> {
+    let Ok(raw_val) = serde_json::from_str::<serde_json::Value>(txt) else {
+        return Some(SelfHostedSignalEnvelope::Error {
+            code: "bad_envelope".to_owned(),
+            message: "invalid self-hosted signal JSON envelope".to_owned(),
+        });
+    };
+    let Some(obj) = raw_val.as_object() else {
+        return Some(SelfHostedSignalEnvelope::Error {
+            code: "bad_envelope".to_owned(),
+            message: "signal envelope must be a JSON object".to_owned(),
+        });
+    };
+    let Some(outer_type) = obj.get("type").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(SelfHostedSignalEnvelope::Error {
+            code: "bad_envelope".to_owned(),
+            message: "signal envelope missing string 'type'".to_owned(),
+        });
+    };
+    let is_known_type = matches!(
+        outer_type,
+        "register_host"
+            | "registered"
+            | "heartbeat"
+            | "heartbeat_ack"
+            | "punch_hole_offer"
+            | "punch_hole_ready"
+            | "krp_extension"
+            | "error"
+    );
+    if is_known_type {
+        return Some(SelfHostedSignalEnvelope::Error {
+            code: "bad_envelope".to_owned(),
+            message: format!("invalid '{outer_type}' signal payload: {deser_err}"),
+        });
+    }
+    let must_understand = obj
+        .get("must_understand")
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            obj.get("payload")
+                .and_then(|p| p.get("must_understand"))
+                .and_then(|v| v.as_bool())
+        })
+        .unwrap_or(false);
+    if must_understand {
+        Some(SelfHostedSignalEnvelope::Error {
+            code: "unsupported_signal_type".to_owned(),
+            message: format!("unsupported signal type '{outer_type}'"),
+        })
+    } else {
+        None
+    }
+}
+
 async fn handle_self_hosted_signal_ws(
     socket: WebSocket,
     state: Arc<RelayState>,
@@ -2814,6 +3340,8 @@ async fn handle_self_hosted_signal_ws(
     let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
     ping_iv.tick().await;
     let mut last_client_activity = Instant::now();
+    let mut ext_rate_window = Instant::now();
+    let mut ext_rate_count: u32 = 0;
 
     loop {
         let idle_limit = if registered_device_id.is_some() {
@@ -2849,13 +3377,14 @@ async fn handle_self_hosted_signal_ws(
                 last_client_activity = Instant::now();
                 match msg {
                     Message::Text(txt) => {
-                        let Ok(env) = serde_json::from_str::<SelfHostedSignalEnvelope>(&txt) else {
-                            let err = SelfHostedSignalEnvelope::Error {
-                                code: "bad_envelope".to_owned(),
-                                message: "invalid self-hosted signal JSON envelope".to_owned(),
-                            };
-                            let _ = out_tx.try_send(err);
-                            continue;
+                        let env = match serde_json::from_str::<SelfHostedSignalEnvelope>(&txt) {
+                            Ok(parsed) => parsed,
+                            Err(deser_err) => {
+                                if let Some(err_env) = classify_failed_signal_envelope(&txt, &deser_err) {
+                                    let _ = out_tx.try_send(err_env);
+                                }
+                                continue;
+                            }
                         };
                         match env {
                             SelfHostedSignalEnvelope::RegisterHost { registration } => {
@@ -2898,6 +3427,7 @@ async fn handle_self_hosted_signal_ws(
                                 lan_addrs,
                                 wan_addrs,
                                 targets,
+                                ext,
                             } => {
                                 let target_dev = registered_device_id
                                     .as_deref()
@@ -2908,6 +3438,7 @@ async fn handle_self_hosted_signal_ws(
                                     lan_addrs,
                                     wan_addrs,
                                     targets,
+                                    ext,
                                     &observed_ip,
                                 )
                                 .await;
@@ -2919,6 +3450,7 @@ async fn handle_self_hosted_signal_ws(
                             SelfHostedSignalEnvelope::PunchHoleReady {
                                 session_id,
                                 host_addrs,
+                                ext,
                             } => {
                                 let Some(ref reg_dev) = registered_device_id else {
                                     continue;
@@ -2926,7 +3458,7 @@ async fn handle_self_hosted_signal_ws(
                                 let clean_sid = session_id.trim();
                                 if !is_valid_session_id(clean_sid) {
                                     continue;
-                                }
+                                };
                                 let clean_addrs = sanitize_peer_addr_list(host_addrs, 20);
                                 let sidx = hash_shard(clean_sid, SESSION_SHARDS);
                                 let matched_tx = state.punch_waiter_shards[sidx]
@@ -2943,7 +3475,92 @@ async fn handle_self_hosted_signal_ws(
                                         }
                                     });
                                 if let Some(tx) = matched_tx {
-                                    let _ = tx.send(clean_addrs);
+                                    let _ = tx.send((clean_addrs, ext));
+                                }
+                            }
+                            SelfHostedSignalEnvelope::KrpExtension {
+                                target_device_id,
+                                from_device_id: _,
+                                session_id,
+                                schema,
+                                must_understand,
+                                payload,
+                            } => {
+                                if ext_rate_window.elapsed() >= Duration::from_secs(10) {
+                                    ext_rate_window = Instant::now();
+                                    ext_rate_count = 0;
+                                }
+                                ext_rate_count = ext_rate_count.saturating_add(1);
+                                if ext_rate_count > 60 {
+                                    if ext_rate_count == 61 || must_understand {
+                                        let _ = out_tx.try_send(SelfHostedSignalEnvelope::Error {
+                                            code: "rate_limited".to_owned(),
+                                            message: "extension signaling rate limit exceeded (60 msg / 10s)".to_owned(),
+                                        });
+                                    }
+                                    continue;
+                                }
+                                let clean_schema = schema.trim();
+                                if !ext::is_valid_ext_schema(clean_schema) {
+                                    let _ = out_tx.try_send(SelfHostedSignalEnvelope::Error {
+                                        code: "invalid_extension_schema".to_owned(),
+                                        message: "extension schema must be 1..=96 chars matching [A-Za-z0-9._:-]".to_owned(),
+                                    });
+                                    continue;
+                                }
+                                let clean_session = session_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned);
+                                if let Some(ref sid) = clean_session
+                                    && !is_valid_session_id(sid)
+                                {
+                                    let _ = out_tx.try_send(SelfHostedSignalEnvelope::Error {
+                                        code: "invalid_session_id".to_owned(),
+                                        message: "invalid session_id in KrpExtension".to_owned(),
+                                    });
+                                    continue;
+                                }
+                                let target_opt = target_device_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned);
+                                if let Some(target_dev) = target_opt {
+                                    if target_dev.len() > 128 {
+                                        if must_understand {
+                                            let _ = out_tx.try_send(SelfHostedSignalEnvelope::Error {
+                                                code: "target_unreachable".to_owned(),
+                                                message: "invalid target_device_id".to_owned(),
+                                            });
+                                        }
+                                        continue;
+                                    }
+                                    let peer_tx = state.signal_shards[hash_shard(&target_dev, PEER_SHARDS)]
+                                        .read()
+                                        .ok()
+                                        .and_then(|sg| sg.get(&target_dev).map(|h| h.tx.clone()));
+                                    let forwarded = SelfHostedSignalEnvelope::KrpExtension {
+                                        target_device_id: Some(target_dev.clone()),
+                                        from_device_id: registered_device_id.clone(),
+                                        session_id: clean_session,
+                                        schema: clean_schema.to_owned(),
+                                        must_understand,
+                                        payload,
+                                    };
+                                    let sent = peer_tx.is_some_and(|tx| tx.try_send(forwarded).is_ok());
+                                    if !sent && must_understand {
+                                        let _ = out_tx.try_send(SelfHostedSignalEnvelope::Error {
+                                            code: "target_unreachable".to_owned(),
+                                            message: format!("target device '{target_dev}' is offline or unreachable"),
+                                        });
+                                    }
+                                } else if must_understand {
+                                    let _ = out_tx.try_send(SelfHostedSignalEnvelope::Error {
+                                        code: "unsupported_extension".to_owned(),
+                                        message: format!("relay does not understand extension schema '{clean_schema}'"),
+                                    });
                                 }
                             }
                             _ => {}
@@ -3075,6 +3692,7 @@ async fn ws_relay_upgrade(
     let (base_sid, substream_tag) = split_substream_sid(clean_sid);
     let is_substream = substream_tag.is_some();
 
+    let provided = extract_request_token(&headers, &q.token);
     let (verified_tok, max_bytes_grant) = if let Some(ref contrib) = state.config.contributed {
         if state.draining.load(Ordering::Relaxed) && !is_substream {
             return (
@@ -3085,7 +3703,7 @@ async fn ws_relay_upgrade(
         }
         let now = now_epoch_ms();
         match verify_contributed_hmac_ticket(
-            &q.token,
+            provided,
             base_sid,
             role,
             &contrib.ticket_secret,
@@ -3116,7 +3734,7 @@ async fn ws_relay_upgrade(
                         }
                     }
                 }
-                (q.token.trim().to_owned(), grant_bytes)
+                (provided.to_owned(), grant_bytes)
             }
             Err(reason) => {
                 state.record_ip_auth_failure(&observed_ip).await;
@@ -3133,6 +3751,14 @@ async fn ws_relay_upgrade(
         }
         (state.expected_key.clone(), 0)
     };
+
+    if is_substream && !state.try_register_substream(base_sid, clean_sid) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "maximum substream limit (32) exceeded for primary session" })),
+        )
+            .into_response();
+    }
 
     if !is_substream
         && state.max_sessions > 0
@@ -3204,10 +3830,11 @@ async fn http_stream_tunnel(
     {
         return (StatusCode::SERVICE_UNAVAILABLE, "relay node is draining").into_response();
     }
+    let provided = extract_request_token(&headers, &q.token);
     let max_bytes_grant = if let Some(ref contrib) = state.config.contributed {
         let now = now_epoch_ms();
         match verify_contributed_hmac_ticket(
-            &q.token,
+            provided,
             base_sid,
             role,
             &contrib.ticket_secret,
@@ -3245,6 +3872,13 @@ async fn http_stream_tunnel(
         }
         0
     };
+    if substream_tag.is_some() && !state.try_register_substream(base_sid, clean_sid) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "maximum substream limit (32) exceeded for primary session",
+        )
+            .into_response();
+    }
     if substream_tag.is_none()
         && state.max_sessions > 0
         && state.active_sessions.load(Ordering::Relaxed) >= state.max_sessions
@@ -3979,6 +4613,7 @@ mod tests {
             max_sessions: 0,
             trust_proxy: false,
             contributed: None,
+            ..RelayConfig::default()
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -4350,7 +4985,12 @@ mod tests {
                 heartbeat_token: "hb-tok-oss-1".into(),
                 listen_port: 0,
                 max_bandwidth_mbps: 500,
+                auto_update_enabled: true,
+                blacklisted_update_sha256: Vec::new(),
+                pending_update: None,
+                last_update_status: None,
             }),
+            ..RelayConfig::default()
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -4364,13 +5004,13 @@ mod tests {
             .unwrap();
         });
 
-        // 1. Healthz explicitly declares `auto_update_enabled = false` & `mode = community_contributed`,
+        // 1. Healthz explicitly declares `auto_update_enabled = true` by default in `community_contributed`,
         //    `/v1/node/cert` returns signed cert JSON, and `/v1/self-hosted/peers` returns 403!
         let (st_h, body_h) = http_request(port, "GET", "/healthz", None).await;
         assert_eq!(st_h, 200);
         let hj: serde_json::Value = serde_json::from_str(&body_h).unwrap();
         assert_eq!(hj["mode"], "community_contributed");
-        assert_eq!(hj["auto_update_enabled"], false);
+        assert_eq!(hj["auto_update_enabled"], true);
         assert_eq!(hj["node_id"], "node-oss-contrib-1");
 
         let (st_cert, body_cert) = http_request(port, "GET", "/v1/node/cert", None).await;
@@ -4583,6 +5223,10 @@ mod tests {
             heartbeat_token: "hb-atomic-token-123".into(),
             listen_port: 27690,
             max_bandwidth_mbps: 1_000,
+            auto_update_enabled: true,
+            blacklisted_update_sha256: Vec::new(),
+            pending_update: None,
+            last_update_status: None,
         };
 
         save_contributed_credentials(&cred_path, &original)
@@ -4643,7 +5287,12 @@ mod tests {
                 heartbeat_token: "hb-redteam-1".into(),
                 listen_port: 0,
                 max_bandwidth_mbps: 500,
+                auto_update_enabled: true,
+                blacklisted_update_sha256: Vec::new(),
+                pending_update: None,
+                last_update_status: None,
             }),
+            ..RelayConfig::default()
         });
 
         // [P2-2] Ticket `exp` > now + 600_000 (10 min horizon) MUST be rejected
@@ -5015,6 +5664,7 @@ mod tests {
                 wan_addrs: vec!["udp://198.51.100.10:41200".into()],
                 requires_pin: true,
                 targets: vec![],
+                ext: RelayExtBag::default(),
             },
         };
         host_sig_ws
@@ -5043,6 +5693,7 @@ mod tests {
                     session_id,
                     controller_device_id,
                     peer_addrs,
+                    ..
                 } => {
                     assert_eq!(controller_device_id, "ctrl-zero-login-1");
                     assert_eq!(peer_addrs, vec!["udp://203.0.113.55:53100".to_string()]);
@@ -5052,6 +5703,7 @@ mod tests {
                             "udp://198.51.100.10:41201".into(),
                             "198.51.100.10:17590".into(),
                         ],
+                        ext: RelayExtBag::default(),
                     };
                     host_sig_ws
                         .write_all(&encode_client_text_frame(
@@ -5072,6 +5724,7 @@ mod tests {
             controller_device_id: "ctrl-zero-login-1".into(),
             session_id: Some("try-1".into()),
             controller_addrs: vec!["udp://203.0.113.55:53100".into()],
+            ext: RelayExtBag::default(),
         })
         .unwrap();
         let (st_punch, punch_body) = http_request(
@@ -5160,7 +5813,12 @@ mod tests {
                     heartbeat_token: "hb_tok_12345678".into(),
                     listen_port: 17690,
                     max_bandwidth_mbps: 500,
+                    auto_update_enabled: true,
+                    blacklisted_update_sha256: Vec::new(),
+                    pending_update: None,
+                    last_update_status: None,
                 }),
+                ..RelayConfig::default()
             });
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -5182,7 +5840,7 @@ mod tests {
             assert_eq!(st_h, 200);
             let hj: serde_json::Value = serde_json::from_str(&body_h).unwrap();
             assert_eq!(hj["mode"], "community_contributed");
-            assert_eq!(hj["auto_update_enabled"], false);
+            assert_eq!(hj["auto_update_enabled"], true);
             assert_eq!(http_request(port, "GET", "/v1/node/cert", None).await.0, 200);
 
             // Every `/v1/self-hosted/*` endpoint MUST be strictly disabled (`403 Forbidden`) in Contributed Mode
@@ -5284,6 +5942,7 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
             max_sessions: 32,
             trust_proxy: false,
             contributed: None,
+            ..RelayConfig::default()
         });
         state.set_tls_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
         assert!(state.is_tls_enabled());
@@ -5404,5 +6063,1099 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
 
         let _ = stop_tx.send(());
         srv.abort();
+    }
+
+    async fn ws_connect_with_headers(
+        port: u16,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(TcpStream, Vec<u8>), u16> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut hdrs = String::new();
+        for (k, v) in extra_headers {
+            hdrs.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{hdrs}\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF during WS handshake");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]);
+                let status = head
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse::<u16>()
+                    .unwrap();
+                if status == 101 {
+                    return Ok((stream, buf[pos + 4..].to_vec()));
+                }
+                return Err(status);
+            }
+        }
+    }
+
+    #[test]
+    fn four_segment_relay_build_version_and_is_newer_semver_prevent_update_loops() {
+        let ver = relay_build_version();
+        let parsed = updater::parse_semver_4(ver)
+            .expect("relay_build_version() must parse as valid 3- or 4-segment semver");
+        assert!(
+            ver.split('.').count() >= 3,
+            "expected multi-segment build version, got: {ver}"
+        );
+        assert!(parsed[0] > 0 || parsed[1] > 0 || parsed[2] > 0);
+
+        // Strict 4-segment semver comparisons
+        assert!(is_newer_semver("0.1.8.0082", "0.1.8.0081"));
+        assert!(is_newer_semver("v0.1.8.0082", "0.1.8.0081"));
+        assert!(!is_newer_semver("0.1.8.0081", "0.1.8.0081"));
+        assert!(!is_newer_semver("v0.1.8.0081", "0.1.8.0081"));
+        assert!(!is_newer_semver("0.1.8.0080", "0.1.8.0081"));
+        assert!(!is_newer_semver("0.1.8", "0.1.8.0081"));
+        assert!(is_newer_semver("0.1.8.0001", "0.1.8"));
+        assert!(is_newer_semver("0.1.9.0001", "0.1.8.9999"));
+        assert!(!is_newer_semver("invalid.ver", "0.1.8.0081"));
+        assert!(!is_newer_semver("0.1.8.0082", "not-semver"));
+    }
+
+    #[tokio::test]
+    async fn relay_ext_bag_announce_peers_punch_roundtrip_reserved_stripping_proto_pollution_and_quic_schemes()
+    {
+        // 1. Direct candidate scheme preservation & sanitization checks
+        let cleaned_addrs = sanitize_peer_addr_list(
+            vec![
+                "192.168.1.20:17590".into(),
+                "udp://198.51.100.10:17590".into(),
+                "quic://198.51.100.10:17582".into(),
+                "tcp://[2001:db8::9]:17583".into(),
+                "webrtc+udp://203.0.113.44:54321".into(),
+                "0.0.0.0:17590".into(),
+                "quic://0.0.0.0:17582".into(),
+                "quic://[::]:17582".into(),
+                "quic://224.0.0.1:17582".into(),
+                "quic://198.51.100.10:0".into(),
+                "UPPER://198.51.100.10:17582".into(),
+                "bad_scheme://198.51.100.10:17582".into(),
+                format!("quic://198.51.100.10:17582/{}", "a".repeat(130)),
+            ],
+            16,
+        );
+        assert_eq!(
+            cleaned_addrs,
+            vec![
+                "192.168.1.20:17590",
+                "udp://198.51.100.10:17590",
+                "quic://198.51.100.10:17582",
+                "tcp://[2001:db8::9]:17583",
+                "webrtc+udp://203.0.113.44:54321",
+            ]
+        );
+
+        // 2. Prototype-pollution & nesting depth hard rejections
+        for bad_key in ["__proto__", "constructor", "prototype"] {
+            let polluted = format!(
+                "{{\"device_id\":\"d1\",\"future_obj\":{{\"{bad_key}\":\"pwn\"}}}}"
+            );
+            assert!(
+                serde_json::from_str::<PeerAnnounceRequest>(&polluted).is_err(),
+                "must reject prototype-pollution key `{bad_key}` at nested depth"
+            );
+        }
+        let too_deep = serde_json::json!({
+            "device_id": "d-deep",
+            "ext_d1": { "d2": { "d3": { "d4": { "d5": { "d6": { "d7": 1 } } } } } }
+        });
+        assert!(
+            serde_json::from_value::<PeerAnnounceRequest>(too_deep).is_err(),
+            "must reject extension depth > MAX_EXT_DEPTH (6)"
+        );
+
+        // 3. Live round-trip across `/v1/self-hosted/announce` -> `/v1/self-hosted/peers` & `/v1/self-hosted/punch`
+        let secret = "kuku_ext_roundtrip_key_99";
+        let state = RelayState::new(RelayConfig {
+            access_key: Some(secret.into()),
+            ..RelayConfig::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = build_router(Arc::clone(&state));
+        let srv = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        // Announce with unknown extension fields, `quic://` WAN candidate, oversized >4KiB extra field (clamped),
+        // and attempted reserved-key shadowing (`online: false`, `token: "leak"`, `observed_ip: "9.9.9.9"`)
+        let announce_payload = serde_json::json!({
+            "device_id": "host-ext-quic-1",
+            "peer_code": "812345678",
+            "display_name": "QUIC Future Host",
+            "os_platform": "linux",
+            "node_kind": "desktop_agent",
+            "krp_port": 17590,
+            "lan_addrs": ["quic://192.168.50.10:17590"],
+            "wan_addrs": ["quic://198.51.100.88:17582"],
+            "requires_pin": true,
+            "targets": [{"kind": "desktop", "fps_cap": 144}],
+            "future_codec": "av1_10bit_hdr",
+            "quic_alpn": ["krp-v3", "krp-v2"],
+            "huge_blob_drop": "x".repeat(5000),
+            "online": false,
+            "token": "should-be-stripped",
+            "observed_ip": "9.9.9.9",
+            "punched": true
+        });
+        let (st_ann, _) = http_request(
+            port,
+            "POST",
+            &format!("/v1/self-hosted/announce?token={secret}"),
+            Some(&announce_payload.to_string()),
+        )
+        .await;
+        assert_eq!(st_ann, 200);
+
+        // Prototype-polluted announce over HTTP returns 400/422
+        let (st_polluted, _) = http_request(
+            port,
+            "POST",
+            &format!("/v1/self-hosted/announce?token={secret}"),
+            Some("{\"device_id\":\"evil\",\"__proto__\":{\"admin\":true}}"),
+        )
+        .await;
+        assert!(matches!(st_polluted, 400 | 422));
+
+        // Oversized > 32 KiB `targets` array is rejected with 400
+        let huge_targets = serde_json::json!({
+            "device_id": "evil-targets",
+            "targets": [{"pad": "y".repeat(33 * 1024)}]
+        });
+        let (st_huge_t, _) = http_request(
+            port,
+            "POST",
+            &format!("/v1/self-hosted/announce?token={secret}"),
+            Some(&huge_targets.to_string()),
+        )
+        .await;
+        assert_eq!(st_huge_t, 400);
+
+        let (st_peers, peers_body) = http_request(
+            port,
+            "GET",
+            &format!("/v1/self-hosted/peers?token={secret}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_peers, 200);
+        let peers_val: serde_json::Value = serde_json::from_str(&peers_body).unwrap();
+        let peer0 = &peers_val["peers"][0];
+        assert_eq!(peer0["device_id"], "host-ext-quic-1");
+        assert_eq!(peer0["online"], true, "authoritative `online` must not be shadowed");
+        assert!(peer0.get("token").is_none(), "reserved `token` must be stripped");
+        assert!(peer0.get("observed_ip").is_none(), "reserved `observed_ip` must be stripped");
+        assert!(peer0.get("punched").is_none(), "reserved `punched` must be stripped");
+        assert_eq!(peer0["future_codec"], "av1_10bit_hdr");
+        assert_eq!(peer0["quic_alpn"], serde_json::json!(["krp-v3", "krp-v2"]));
+        assert!(
+            peer0.get("huge_blob_drop").is_none(),
+            "directory clamp_to_directory_budget (4 KiB) must drop oversized field while preserving small fields"
+        );
+        assert_eq!(peer0["lan_addrs"][0], "quic://192.168.50.10:17590");
+        assert_eq!(peer0["wan_addrs"][0], "quic://198.51.100.88:17582");
+
+        // 4. Connect host on `/v1/self-hosted/signal` and verify `/v1/self-hosted/punch` forwards & returns `ext` + `quic://`
+        let (mut host_ws, mut host_buf) = ws_connect(
+            port,
+            &format!("/v1/self-hosted/signal?token={secret}"),
+        )
+        .await
+        .unwrap();
+        let reg_json = serde_json::json!({
+            "type": "register_host",
+            "payload": {
+                "registration": {
+                    "device_id": "host-ext-quic-1",
+                    "peer_code": "812345678",
+                    "krp_port": 17590,
+                    "wan_addrs": ["quic://198.51.100.88:17582"],
+                    "future_codec": "av1_10bit_hdr"
+                }
+            }
+        });
+        host_ws
+            .write_all(&encode_client_text_frame(&reg_json.to_string()))
+            .await
+            .unwrap();
+        let _ = read_server_text_frame(&mut host_ws, &mut host_buf).await;
+
+        let host_task = tokio::spawn(async move {
+            let offer_raw = read_server_text_frame(&mut host_ws, &mut host_buf).await;
+            let offer_val: serde_json::Value = serde_json::from_str(&offer_raw).unwrap();
+            assert_eq!(offer_val["type"], "punch_hole_offer");
+            assert_eq!(
+                offer_val["payload"]["peer_addrs"],
+                serde_json::json!(["quic://203.0.113.77:51820"])
+            );
+            assert_eq!(offer_val["payload"]["ice_ufrag"], "ctrl-ufrag-v3");
+            assert!(offer_val["payload"].get("token").is_none());
+
+            let sid = offer_val["payload"]["session_id"].as_str().unwrap();
+            let ready_json = serde_json::json!({
+                "type": "punch_hole_ready",
+                "payload": {
+                    "session_id": sid,
+                    "host_addrs": ["quic://198.51.100.88:49999"],
+                    "ice_ufrag": "host-ufrag-v3",
+                    "selected_cipher": "chacha20-poly1305",
+                    "punched": false
+                }
+            });
+            host_ws
+                .write_all(&encode_client_text_frame(&ready_json.to_string()))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        });
+
+        let punch_body = serde_json::json!({
+            "target": "812-345-678",
+            "controller_device_id": "ctrl-ext-1",
+            "controller_addrs": ["quic://203.0.113.77:51820"],
+            "ice_ufrag": "ctrl-ufrag-v3",
+            "token": "attempt-shadow"
+        });
+        let (st_p, resp_p) = http_request(
+            port,
+            "POST",
+            &format!("/v1/self-hosted/punch?token={secret}"),
+            Some(&punch_body.to_string()),
+        )
+        .await;
+        assert_eq!(st_p, 200);
+        let pv: serde_json::Value = serde_json::from_str(&resp_p).unwrap();
+        assert_eq!(pv["ok"], true);
+        assert_eq!(pv["punched"], true, "authoritative `punched` must remain true");
+        assert_eq!(pv["host_addrs"][0], "quic://198.51.100.88:49999");
+        assert_eq!(pv["ice_ufrag"], "host-ufrag-v3");
+        assert_eq!(pv["selected_cipher"], "chacha20-poly1305");
+        assert_eq!(pv["peer"]["future_codec"], "av1_10bit_hdr");
+
+        host_task.await.unwrap();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn self_hosted_signal_krp_extension_peer_routing_anti_spoofing_and_two_stage_unknown_frame_feedback()
+    {
+        let secret = "kuku_signal_krp_ext_secret";
+        let state = RelayState::new(RelayConfig {
+            access_key: Some(secret.into()),
+            ..RelayConfig::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = build_router(Arc::clone(&state));
+        let srv = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (mut ws_a, mut buf_a) = ws_connect(
+            port,
+            &format!("/v1/self-hosted/signal?token={secret}"),
+        )
+        .await
+        .unwrap();
+        let (mut ws_b, mut buf_b) = ws_connect(
+            port,
+            &format!("/v1/self-hosted/signal?token={secret}"),
+        )
+        .await
+        .unwrap();
+
+        for (ws, buf, dev_id) in [(&mut ws_a, &mut buf_a, "peer-alpha"), (&mut ws_b, &mut buf_b, "peer-beta")]
+        {
+            let reg = serde_json::json!({
+                "type": "register_host",
+                "payload": { "registration": { "device_id": dev_id, "krp_port": 17590 } }
+            });
+            ws.write_all(&encode_client_text_frame(&reg.to_string()))
+                .await
+                .unwrap();
+            let ack = read_server_text_frame(ws, buf).await;
+            assert!(ack.contains("\"registered\""));
+        }
+
+        // 1. Peer-alpha sends KrpExtension to peer-beta with spoofed `from_device_id` -> server stamps `"peer-alpha"`
+        let ext_to_b = serde_json::json!({
+            "type": "krp_extension",
+            "payload": {
+                "target_device_id": "peer-beta",
+                "from_device_id": "spoofed-evil-device",
+                "session_id": "sess-ice-99",
+                "schema": "krp.webrtc.ice.v1",
+                "must_understand": false,
+                "payload": { "candidate": "quic://198.51.100.7:50000", "priority": 100 }
+            }
+        });
+        ws_a.write_all(&encode_client_text_frame(&ext_to_b.to_string()))
+            .await
+            .unwrap();
+        let routed_txt = read_server_text_frame(&mut ws_b, &mut buf_b).await;
+        let routed: serde_json::Value = serde_json::from_str(&routed_txt).unwrap();
+        assert_eq!(routed["type"], "krp_extension");
+        assert_eq!(routed["payload"]["from_device_id"], "peer-alpha");
+        assert_eq!(routed["payload"]["target_device_id"], "peer-beta");
+        assert_eq!(routed["payload"]["session_id"], "sess-ice-99");
+        assert_eq!(routed["payload"]["schema"], "krp.webrtc.ice.v1");
+        assert_eq!(
+            routed["payload"]["payload"]["candidate"],
+            "quic://198.51.100.7:50000"
+        );
+
+        // 2. Offline target with `must_understand = true` returns `target_unreachable`
+        let ext_offline = serde_json::json!({
+            "type": "krp_extension",
+            "payload": {
+                "target_device_id": "peer-offline-999",
+                "schema": "krp.nego.v2",
+                "must_understand": true,
+                "payload": {}
+            }
+        });
+        ws_a.write_all(&encode_client_text_frame(&ext_offline.to_string()))
+            .await
+            .unwrap();
+        let err1: serde_json::Value =
+            serde_json::from_str(&read_server_text_frame(&mut ws_a, &mut buf_a).await).unwrap();
+        assert_eq!(err1["type"], "error");
+        assert_eq!(err1["payload"]["code"], "target_unreachable");
+
+        // 3. Server-targeted (`target_device_id: None`) with `must_understand = true` returns `unsupported_extension`
+        let ext_server = serde_json::json!({
+            "type": "krp_extension",
+            "payload": {
+                "schema": "krp.relay.quantum_feature.v9",
+                "must_understand": true,
+                "payload": {}
+            }
+        });
+        ws_a.write_all(&encode_client_text_frame(&ext_server.to_string()))
+            .await
+            .unwrap();
+        let err2: serde_json::Value =
+            serde_json::from_str(&read_server_text_frame(&mut ws_a, &mut buf_a).await).unwrap();
+        assert_eq!(err2["type"], "error");
+        assert_eq!(err2["payload"]["code"], "unsupported_extension");
+
+        // 4. Two-stage unknown outer signal frame handling:
+        //    First send advisory unknown frame (`must_understand: false`) -> MUST be silently ignored,
+        //    then send mandatory unknown frame (`must_understand: true`) -> immediately returns `unsupported_signal_type`!
+        let unknown_advisory = serde_json::json!({
+            "type": "future_clipboard_telemetry",
+            "must_understand": false,
+            "payload": { "hint": 42 }
+        });
+        let unknown_mandatory = serde_json::json!({
+            "type": "future_mandatory_handshake",
+            "must_understand": true,
+            "payload": {}
+        });
+        ws_a.write_all(&encode_client_text_frame(&unknown_advisory.to_string()))
+            .await
+            .unwrap();
+        ws_a.write_all(&encode_client_text_frame(&unknown_mandatory.to_string()))
+            .await
+            .unwrap();
+        let err3: serde_json::Value =
+            serde_json::from_str(&read_server_text_frame(&mut ws_a, &mut buf_a).await).unwrap();
+        assert_eq!(err3["type"], "error");
+        assert_eq!(err3["payload"]["code"], "unsupported_signal_type");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn generalized_dynamic_substreams_cap32_teardown_udp_2048_ext_kinds_and_krp_http_advisory_skip()
+    {
+        // 1. Unit assertions on `split_substream_sid`
+        assert_eq!(split_substream_sid("__diag__"), ("__diag__", None));
+        assert_eq!(split_substream_sid("__leading__audio"), ("__leading__audio", None));
+        assert_eq!(split_substream_sid("trailing__"), ("trailing__", None));
+        assert_eq!(split_substream_sid("sess-1__audio"), ("sess-1", Some("audio")));
+        assert_eq!(split_substream_sid("sess-1__media_20"), ("sess-1", Some("media_20")));
+        assert_eq!(split_substream_sid("sess_1__usb-cam_2"), ("sess_1", Some("usb-cam_2")));
+        assert_eq!(split_substream_sid("sess___triple"), ("sess___triple", None));
+        assert_eq!(split_substream_sid("sess__nested__two"), ("sess__nested__two", None));
+
+        // 2. KRP-HTTP v1 `decode_uplink_frames` forwards `0x10..=0x7F` as binary and skips `0x80..=0xFE` by `len`
+        let mut raw_http_frames = Vec::new();
+        let push_frame = |buf: &mut Vec<u8>, kind: u8, seq: u64, data: &[u8]| {
+            buf.push(kind);
+            buf.extend_from_slice(&seq.to_le_bytes());
+            buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            buf.extend_from_slice(data);
+        };
+        push_frame(&mut raw_http_frames, 0x10, 1, b"EXT_AUDIO_OPUS");
+        push_frame(&mut raw_http_frames, 0x80, 2, b"HOP_BY_HOP_HINT_SKIP_ME");
+        push_frame(&mut raw_http_frames, 0xFE, 3, b"VENDOR_ADVISORY_SKIP_ME");
+        push_frame(&mut raw_http_frames, 0x7F, 4, b"EXT_CLIPBOARD_CHUNK");
+        let decoded = http_relay::decode_uplink_frames(&raw_http_frames)
+            .expect("decode_uplink_frames must not fail with 400 on extension/advisory kinds");
+        assert_eq!(decoded.len(), 2);
+        match &decoded[0] {
+            Message::Binary(b) => assert_eq!(b.as_ref(), b"EXT_AUDIO_OPUS"),
+            other => panic!("expected Binary for 0x10, got {other:?}"),
+        }
+        match &decoded[1] {
+            Message::Binary(b) => assert_eq!(b.as_ref(), b"EXT_CLIPBOARD_CHUNK"),
+            other => panic!("expected Binary for 0x7F, got {other:?}"),
+        }
+
+        // 3. Live Contributed Mode dynamic substreams (`__audio`, `__media_20`), header token extraction,
+        //    32-substream anti-amplification cap (`429`), primary teardown, and KRP-UDP 2048B / `0x40..=0xEF`!
+        let ticket_secret = "contrib-dynamic-substreams-secret-2026";
+        let state = RelayState::new(RelayConfig {
+            contributed: Some(ContributedRelayConfig {
+                node_id: "node-dyn-sub-1".into(),
+                authority_pubkey_hex: "aa".repeat(32),
+                ticket_secret: ticket_secret.into(),
+                cert_json: serde_json::json!({"node_id": "node-dyn-sub-1"}),
+                heartbeat_url: "https://control-remote.kukuvm.com/v1/relay/heartbeat".into(),
+                heartbeat_token: "hb-dyn-1".into(),
+                listen_port: 0,
+                max_bandwidth_mbps: 1000,
+                auto_update_enabled: true,
+                blacklisted_update_sha256: Vec::new(),
+                pending_update: None,
+                last_update_status: None,
+            }),
+            ..RelayConfig::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let udp_sock = bind_tuned_udp_socket(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
+        let (udp_stop_tx, udp_stop_rx) = watch::channel(false);
+        let udp_task = spawn_udp_relay(udp_sock, Arc::clone(&state), udp_stop_rx);
+        let app = build_router(Arc::clone(&state));
+        let srv = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let root_sid = "room-dyn-root";
+        let host_tok = sign_test_contributed_ticket(ticket_secret, root_sid, "host", 100_000, "jti-root-h");
+        let ctrl_tok = sign_test_contributed_ticket(ticket_secret, root_sid, "controller", 100_000, "jti-root-c");
+
+        // Authenticate contributed WS via `Authorization: Bearer` and `x-kuku-relay-key` headers (no `?token=`)!
+        let (prim_host, _) = ws_connect_with_headers(
+            port,
+            &format!("/v1/relay/{root_sid}?role=host"),
+            &[("Authorization", &format!("Bearer {host_tok}"))],
+        )
+        .await
+        .unwrap();
+        let (mut prim_ctrl, _) = ws_connect_with_headers(
+            port,
+            &format!("/v1/relay/{root_sid}?role=controller"),
+            &[("x-kuku-relay-key", &ctrl_tok)],
+        )
+        .await
+        .unwrap();
+
+        // Pair dynamic `__audio` and `__media_20` substreams using root session tickets
+        let (mut audio_host, mut audio_buf) = ws_connect_with_headers(
+            port,
+            &format!("/v1/relay/{root_sid}__audio?role=host"),
+            &[("Authorization", &format!("Bearer {host_tok}"))],
+        )
+        .await
+        .unwrap();
+        let (mut audio_ctrl, _) = ws_connect_with_headers(
+            port,
+            &format!("/v1/relay/{root_sid}__audio?role=controller"),
+            &[("x-kuku-relay-key", &ctrl_tok)],
+        )
+        .await
+        .unwrap();
+
+        let (m20_host, _) = ws_connect(
+            port,
+            &format!("/v1/relay/{root_sid}__media_20?role=host&token={host_tok}"),
+        )
+        .await
+        .unwrap();
+        let (_m20_ctrl, _) = ws_connect(
+            port,
+            &format!("/v1/relay/{root_sid}__media_20?role=controller&token={ctrl_tok}"),
+        )
+        .await
+        .unwrap();
+
+        audio_ctrl
+            .write_all(&encode_client_binary_frame(b"OPUS_AUDIO_PKT"))
+            .await
+            .unwrap();
+        let mut tmp = [0u8; 64];
+        while audio_buf.len() < 16 {
+            let n = audio_host.read(&mut tmp).await.unwrap();
+            audio_buf.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(&audio_buf[2..16], b"OPUS_AUDIO_PKT");
+
+        // Verify shared root meter tracked the 14-byte `__audio` frame under `root_sid`!
+        let root_meter = state.get_or_create_meter(root_sid, 0);
+        assert_eq!(root_meter.total_bytes(), 14);
+
+        // Verify KRP-UDP 2048-byte datagram with extension kind `0x40` and `0xEF` forwards, while `0xF0` is ignored
+        let udp_sid = derive_udp_sid(root_sid);
+        let host_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ctrl_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for (is_host, sock, tok) in [
+            (true, &host_udp, host_tok.as_str()),
+            (false, &ctrl_udp, ctrl_tok.as_str()),
+        ] {
+            let mut bind_pkt = [0u8; 36];
+            bind_pkt[0..2].copy_from_slice(b"KU");
+            bind_pkt[2] = 0x05;
+            bind_pkt[3] = u8::from(is_host);
+            bind_pkt[4..12].copy_from_slice(&udp_sid.to_le_bytes());
+            bind_pkt[20..36].copy_from_slice(&derive_udp_bind_mac(is_host, root_sid, tok));
+            sock.send_to(&bind_pkt, ("127.0.0.1", port)).await.unwrap();
+            let mut ack = [0u8; 32];
+            let (an, _) = sock.recv_from(&mut ack).await.unwrap();
+            assert_eq!(an, 20);
+        }
+
+        // Send hop-by-hop reserved `0xF0` first (must NOT be forwarded), then `0xEF` 2048-byte jumbo datagram!
+        let mut hop_ext_pkt = [0x55u8; 40];
+        hop_ext_pkt[0..2].copy_from_slice(b"KU");
+        hop_ext_pkt[2] = 0xF0;
+        hop_ext_pkt[3] = 1;
+        hop_ext_pkt[4..12].copy_from_slice(&udp_sid.to_le_bytes());
+        host_udp
+            .send_to(&hop_ext_pkt, ("127.0.0.1", port))
+            .await
+            .unwrap();
+
+        let mut jumbo_pkt = vec![0x7Eu8; 2048];
+        jumbo_pkt[0..2].copy_from_slice(b"KU");
+        jumbo_pkt[2] = 0xEF;
+        jumbo_pkt[3] = 1;
+        jumbo_pkt[4..12].copy_from_slice(&udp_sid.to_le_bytes());
+        host_udp
+            .send_to(&jumbo_pkt, ("127.0.0.1", port))
+            .await
+            .unwrap();
+
+        let mut recv_jumbo = vec![0u8; 2200];
+        let (jn, _) = tokio::time::timeout(Duration::from_secs(1), ctrl_udp.recv_from(&mut recv_jumbo))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(jn, 2048);
+        assert_eq!(recv_jumbo[2], 0xEF);
+
+        // Open 30 more distinct substreams (`__extra_0` .. `__extra_29`) to reach the 32-substream cap
+        let mut extra_conns = Vec::new();
+        for idx in 0..30 {
+            let sub_tok = sign_test_contributed_ticket(
+                ticket_secret,
+                root_sid,
+                "controller",
+                100_000,
+                &format!("jti-ex-{idx}"),
+            );
+            let conn = ws_connect(
+                port,
+                &format!("/v1/relay/{root_sid}__extra_{idx}?role=controller&token={sub_tok}"),
+            )
+            .await
+            .expect("substream <= 32 should succeed");
+            extra_conns.push(conn);
+        }
+
+        // The 33rd distinct substream tag MUST be rejected with `429 Too Many Requests`!
+        let tok_33 = sign_test_contributed_ticket(
+            ticket_secret,
+            root_sid,
+            "controller",
+            100_000,
+            "jti-ex-33",
+        );
+        let err_33 = ws_connect(
+            port,
+            &format!("/v1/relay/{root_sid}__extra_overflow_33?role=controller&token={tok_33}"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_33, 429);
+
+        // Closing primary session immediately tears down dynamic `__audio` and `__media_20` substreams!
+        prim_ctrl
+            .write_all(&[0x88, 0x80, 0x01, 0x02, 0x03, 0x04])
+            .await
+            .unwrap();
+        drop(prim_ctrl);
+        drop(prim_host);
+
+        for mut dyn_sock in [audio_host, m20_host] {
+            let closed = tokio::time::timeout(Duration::from_millis(600), async move {
+                let mut b = [0u8; 64];
+                while let Ok(n) = dyn_sock.read(&mut b).await {
+                    if n == 0 {
+                        return true;
+                    }
+                }
+                true
+            })
+            .await
+            .unwrap_or(false);
+            assert!(closed, "dynamic substream must close immediately on primary disconnect");
+        }
+
+        drop(extra_conns);
+        let _ = udp_stop_tx.send(true);
+        udp_task.abort();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn dual_signature_update_manifest_6_gates_ssrf_allowlist_atomic_swap_and_two_strike_rollback()
+    {
+        use ed25519_dalek::Signer;
+
+        assert_eq!(
+            OFFICIAL_OFFLINE_RELEASE_PUBKEY_HEX,
+            "3560eafd1fe5ec6ae60d4a55062cad37da7a46d1b6b16f9f20e5270c939a022a"
+        );
+
+        // Origin allowlist & Anti-SSRF IP classification checks
+        assert!(updater::is_allowed_public_release_host("downloads.kukuvm.com"));
+        assert!(updater::is_allowed_public_release_host("github.com"));
+        assert!(updater::is_allowed_public_release_host("objects.githubusercontent.com"));
+        assert!(updater::is_allowed_public_release_host("release-assets.githubusercontent.com"));
+        assert!(updater::is_allowed_public_release_host("pkg-containers.githubusercontent.com"));
+        assert!(!updater::is_allowed_public_release_host("evil.example.com"));
+        assert!(!updater::is_allowed_public_release_host("evilgithubusercontent.com"));
+        assert!(!updater::is_allowed_public_release_host("127.0.0.1"));
+        assert!(updater::validate_release_download_url("http://downloads.kukuvm.com/bin", false).is_err());
+        assert!(updater::validate_release_download_url("https://user@downloads.kukuvm.com/bin", false).is_err());
+
+        for private_ip in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.16.10.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "::1",
+            "fe80::1",
+            "fd00::1234",
+            "::ffff:127.0.0.1",
+        ] {
+            let ip: std::net::IpAddr = private_ip.parse().unwrap();
+            assert!(
+                !updater::is_public_routable_ip(ip),
+                "anti-SSRF must reject non-public IP {private_ip}"
+            );
+        }
+        assert!(updater::is_public_routable_ip("93.184.216.34".parse().unwrap()));
+
+        // Generate test Cloud Authority keypair and test Offline Cold keypair
+        let auth_sk = SigningKey::from_bytes(&[0x11u8; 32]);
+        let auth_pk_hex = hex_encode(&auth_sk.verifying_key().to_bytes());
+        let cold_sk = SigningKey::from_bytes(&[0x22u8; 32]);
+        let cold_pk_hex = hex_encode(&cold_sk.verifying_key().to_bytes());
+
+        // Craft a valid native binary payload (`\x7FELF` for `linux-x86_64`)
+        let mut fake_elf = b"\x7FELF_KUKU_RELAY_V0_1_8_9999_SIGNED_PAYLOAD".to_vec();
+        fake_elf.resize(128, 0x90);
+        let elf_sha256 = hex_encode(&sha256_bytes(&fake_elf));
+        let now_ms = 1_800_000_000_000u64;
+
+        let sign_manifest = |mut m: SignedRelayUpdateManifest,
+                             use_auth: &SigningKey,
+                             use_cold: Option<&SigningKey>| {
+            let auth_msg = updater::build_authority_update_message(&m);
+            m.signature_hex = hex_encode(&use_auth.sign(auth_msg.as_bytes()).to_bytes());
+            if let Some(csk) = use_cold {
+                let rel_msg = updater::build_offline_release_message(&m);
+                m.release_signature_hex = hex_encode(&csk.sign(rel_msg.as_bytes()).to_bytes());
+            }
+            m
+        };
+
+        let base_manifest = SignedRelayUpdateManifest {
+            track: "community_contributed".into(),
+            version: "0.1.8.0082".into(),
+            arch: "linux-x86_64".into(),
+            download_url: "https://downloads.kukuvm.com/kuku-relay/v0.1.8.0082/kuku-relay-linux-x86_64".into(),
+            sha256_hex: elf_sha256.clone(),
+            file_size_bytes: fake_elf.len() as u64,
+            issued_at_ms: now_ms - 5_000,
+            expires_at_ms: now_ms + 300_000,
+            urgent_security: false,
+            signature_hex: String::new(),
+            release_signature_hex: String::new(),
+        };
+
+        // Valid dual-signed `community_contributed` manifest passes Gates 1..=5
+        let valid_m = sign_manifest(base_manifest.clone(), &auth_sk, Some(&cold_sk));
+        let ok_ctx = updater::ManifestVerifyContext {
+            authority_pubkey_hex: &auth_pk_hex,
+            offline_release_pubkey_hex: &cold_pk_hex,
+            current_version: "0.1.8.0081",
+            expected_arch: "linux-x86_64",
+            blacklisted_sha256: &[],
+            now_ms,
+            allow_test_loopback: false,
+        };
+        assert!(updater::verify_signed_update_manifest_with_ctx(&valid_m, &ok_ctx).is_ok());
+
+        // Calling production `verify_signed_update_manifest` (which hardcodes OFFICIAL_OFFLINE_RELEASE_PUBKEY_HEX)
+        // MUST reject `valid_m` because `cold_sk` is NOT the air-gapped official offline cold private key!
+        assert_eq!(
+            verify_signed_update_manifest(
+                &valid_m,
+                &auth_pk_hex,
+                "0.1.8.0081",
+                "linux-x86_64",
+                &[],
+                now_ms
+            ),
+            Err(UpdateRejectReason::InvalidOfflineReleaseSignature)
+        );
+
+        // Missing offline cold-key signature -> rejected even when Cloud Authority signature is valid!
+        let missing_cold = sign_manifest(base_manifest.clone(), &auth_sk, None);
+        assert_eq!(
+            updater::verify_signed_update_manifest_with_ctx(&missing_cold, &ok_ctx),
+            Err(UpdateRejectReason::MissingOfflineReleaseSignature)
+        );
+
+        // `official_managed` track -> rejected at Gate 1!
+        let mut wrong_track = base_manifest.clone();
+        wrong_track.track = "official_managed".into();
+        let wrong_track = sign_manifest(wrong_track, &auth_sk, Some(&cold_sk));
+        assert_eq!(
+            updater::verify_signed_update_manifest_with_ctx(&wrong_track, &ok_ctx),
+            Err(UpdateRejectReason::InvalidTrack)
+        );
+
+        // Downgrade (`0.1.8.0080` vs `0.1.8.0081`) -> rejected at Gate 4!
+        let mut downgrade_m = base_manifest.clone();
+        downgrade_m.version = "0.1.8.0080".into();
+        let downgrade_m = sign_manifest(downgrade_m, &auth_sk, Some(&cold_sk));
+        assert_eq!(
+            updater::verify_signed_update_manifest_with_ctx(&downgrade_m, &ok_ctx),
+            Err(UpdateRejectReason::NotNewerVersion)
+        );
+
+        // Blacklisted SHA-256 -> rejected at Gate 4!
+        let bl = vec![elf_sha256.clone()];
+        let bl_ctx = updater::ManifestVerifyContext {
+            blacklisted_sha256: &bl,
+            ..ok_ctx
+        };
+        assert_eq!(
+            updater::verify_signed_update_manifest_with_ctx(&valid_m, &bl_ctx),
+            Err(UpdateRejectReason::BlacklistedSha256)
+        );
+
+        // Untrusted origin -> rejected at Gate 5!
+        let mut evil_origin = base_manifest.clone();
+        evil_origin.download_url = "https://evil.example.com/kuku-relay-linux-x86_64".into();
+        let evil_origin = sign_manifest(evil_origin, &auth_sk, Some(&cold_sk));
+        assert!(matches!(
+            updater::verify_signed_update_manifest_with_ctx(&evil_origin, &ok_ctx),
+            Err(UpdateRejectReason::UntrustedDownloadOrigin(_))
+        ));
+
+        // End-to-end atomic download (with 302 redirect + `#!` script rejection + `.prev` backup + 2-strike rollback)!
+        let elf_for_srv = fake_elf.clone();
+        let bad_script = b"#!/bin/sh\necho pwned\n".to_vec();
+        let dl_app = Router::new()
+            .route(
+                "/redirect-bin",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "/final-elf")],
+                        "",
+                    )
+                }),
+            )
+            .route(
+                "/final-elf",
+                get(move || {
+                    let b = elf_for_srv.clone();
+                    async move { ([(header::CONTENT_LENGTH, b.len().to_string())], b) }
+                }),
+            )
+            .route(
+                "/shell-script",
+                get(move || {
+                    let s = bad_script.clone();
+                    async move { ([(header::CONTENT_LENGTH, s.len().to_string())], s) }
+                }),
+            );
+        let dl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dl_port = dl_listener.local_addr().unwrap().port();
+        let dl_srv = tokio::spawn(async move {
+            axum::serve(dl_listener, dl_app).await.unwrap();
+        });
+
+        let mut rnd = [0u8; 8];
+        rand::rng().fill_bytes(&mut rnd);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "kuku-relay-updater-test-{}-{}",
+            std::process::id(),
+            hex_encode(&rnd)
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let exe_path = tmp_dir.join("kuku-relay");
+        let old_binary_bytes = b"\x7FELF_OLD_STABLE_V0_1_8_0081".to_vec();
+        std::fs::write(&exe_path, &old_binary_bytes).unwrap();
+
+        // `#!` shell script payload MUST be rejected even if size & SHA-256 matched!
+        let script_bytes = b"#!/bin/sh\necho pwned\n";
+        let script_m = SignedRelayUpdateManifest {
+            download_url: format!("http://127.0.0.1:{dl_port}/shell-script"),
+            sha256_hex: hex_encode(&sha256_bytes(script_bytes)),
+            file_size_bytes: script_bytes.len() as u64,
+            ..base_manifest.clone()
+        };
+        let script_url = reqwest::Url::parse(&script_m.download_url).unwrap();
+        let script_err = updater::download_and_stage_atomic_swap(
+            script_url,
+            &script_m,
+            &exe_path,
+            true,
+            |_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert!(script_err.contains("magic"), "expected magic error, got: {script_err}");
+        assert_eq!(std::fs::read(&exe_path).unwrap(), old_binary_bytes);
+
+        // Valid ELF binary via 302 redirect swaps atomically, creates `kuku-relay.prev`, and records `pending_update`!
+        let mut live_cfg = ContributedRelayConfig {
+            node_id: "node-upd-1".into(),
+            authority_pubkey_hex: auth_pk_hex,
+            ticket_secret: "secret-12345678".into(),
+            cert_json: serde_json::json!({"node_id": "node-upd-1"}),
+            heartbeat_url: "https://control-remote.kukuvm.com/v1/relay/heartbeat".into(),
+            heartbeat_token: "hb-1".into(),
+            listen_port: 17690,
+            max_bandwidth_mbps: 1000,
+            auto_update_enabled: true,
+            blacklisted_update_sha256: Vec::new(),
+            pending_update: None,
+            last_update_status: None,
+        };
+        let mut redir_m = base_manifest;
+        redir_m.download_url = format!("http://127.0.0.1:{dl_port}/redirect-bin");
+        let redir_url = reqwest::Url::parse(&redir_m.download_url).unwrap();
+        updater::download_and_stage_atomic_swap(
+            redir_url,
+            &redir_m,
+            &exe_path,
+            true,
+            |pending| {
+                live_cfg.pending_update = Some(pending);
+                Ok(())
+            },
+        )
+        .await
+        .expect("valid ELF atomic swap should succeed");
+
+        assert_eq!(std::fs::read(&exe_path).unwrap(), fake_elf);
+        let prev_path = updater::prev_binary_path(&exe_path);
+        assert_eq!(std::fs::read(&prev_path).unwrap(), old_binary_bytes);
+        assert_eq!(
+            live_cfg.pending_update.as_ref().unwrap().version,
+            "0.1.8.0082"
+        );
+        assert_eq!(live_cfg.pending_update.as_ref().unwrap().boot_attempts, 0);
+
+        // Test 2-Strike Rollback State Machine:
+        // Strike 1 (boot_attempts -> 1): ContinueNormal
+        let (act1, mut1) =
+            evaluate_startup_pending_update(&mut live_cfg, "0.1.8.0082", &exe_path).unwrap();
+        assert_eq!(act1, StartupUpdateAction::ContinueNormal);
+        assert!(mut1);
+        assert_eq!(live_cfg.pending_update.as_ref().unwrap().boot_attempts, 1);
+
+        // Strike 2 (boot_attempts -> 2): ContinueNormal
+        let (act2, mut2) =
+            evaluate_startup_pending_update(&mut live_cfg, "0.1.8.0082", &exe_path).unwrap();
+        assert_eq!(act2, StartupUpdateAction::ContinueNormal);
+        assert!(mut2);
+        assert_eq!(live_cfg.pending_update.as_ref().unwrap().boot_attempts, 2);
+
+        // Strike 3 (`boot_attempts > 2`): Atomically restores `.prev -> exe_path`, blacklists SHA-256, and returns RolledBackAndExit!
+        let (act3, mut3) =
+            evaluate_startup_pending_update(&mut live_cfg, "0.1.8.0082", &exe_path).unwrap();
+        assert!(mut3);
+        assert_eq!(
+            act3,
+            StartupUpdateAction::RolledBackAndExit {
+                failed_version: "0.1.8.0082".into(),
+                failed_sha256: elf_sha256.clone(),
+            }
+        );
+        assert_eq!(
+            std::fs::read(&exe_path).unwrap(),
+            old_binary_bytes,
+            "2-strike rollback must atomically restore previous binary"
+        );
+        assert!(live_cfg.pending_update.is_none());
+        assert_eq!(live_cfg.blacklisted_update_sha256, vec![elf_sha256]);
+        assert_eq!(
+            live_cfg.last_update_status.as_deref(),
+            Some("rolled_back_from_v0.1.8.0082")
+        );
+
+        // Also verify healthy promotion clears `pending_update` and sets `updated_to_v...`
+        live_cfg.pending_update = Some(PendingRelayUpdate {
+            version: "0.1.8.0083".into(),
+            sha256_hex: "dd".repeat(32),
+            boot_attempts: 1,
+        });
+        let promoted = promote_pending_update_healthy(&mut live_cfg, "0.1.8.0083");
+        assert_eq!(promoted.as_deref(), Some("updated_to_v0.1.8.0083"));
+        assert!(live_cfg.pending_update.is_none());
+        assert_eq!(
+            live_cfg.last_update_status.as_deref(),
+            Some("updated_to_v0.1.8.0083")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        dl_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn mode_default_policy_self_hosted_off_contributed_on_and_local_lock_sovereignty() {
+        // 1. Self-Hosted Mode (`contributed == None`): ALWAYS `auto_update_enabled == false`
+        let sh_state = RelayState::new(RelayConfig {
+            access_key: Some("self-hosted-offline-key".into()),
+            ..RelayConfig::default()
+        });
+        assert!(!sh_state.effective_auto_update_enabled());
+
+        // 2. Legacy `contributed-state.json` without `auto_update_enabled` deserializes as `true` by default!
+        let legacy_json = serde_json::json!({
+            "node_id": "node-legacy-contrib",
+            "authority_pubkey_hex": "aa".repeat(32),
+            "ticket_secret": "legacy-secret-123456",
+            "cert_json": {"node_id": "node-legacy-contrib"},
+            "heartbeat_url": "https://control-remote.kukuvm.com/v1/relay/heartbeat",
+            "heartbeat_token": "hb-legacy-1"
+        });
+        let parsed_contrib: ContributedRelayConfig = serde_json::from_value(legacy_json).unwrap();
+        assert!(
+            parsed_contrib.auto_update_enabled,
+            "Community Contributed Mode must default auto_update_enabled to true"
+        );
+
+        let mut rnd = [0u8; 8];
+        rand::rng().fill_bytes(&mut rnd);
+        let state_dir = std::env::temp_dir().join(format!(
+            "kuku-relay-policy-test-{}-{}",
+            std::process::id(),
+            hex_encode(&rnd)
+        ));
+        let state_path = state_dir.join("contributed-state.json");
+        save_contributed_credentials(&state_path, &parsed_contrib).unwrap();
+
+        // 3. Contributed Mode without `--no-auto-update`: starts with `auto_update_enabled == true`,
+        //    and Cloud heartbeat ACK `auto_update_enabled: Some(false)` toggles & persists to disk!
+        let cb_state = RelayState::new(RelayConfig {
+            contributed: Some(parsed_contrib.clone()),
+            local_auto_update_locked_off: false,
+            state_file_path: Some(state_path.clone()),
+            ..RelayConfig::default()
+        });
+        assert!(cb_state.effective_auto_update_enabled());
+        assert!(!cb_state.local_auto_update_locked_off);
+
+        apply_contributed_heartbeat_ack(
+            &cb_state,
+            ContributedHeartbeatAck {
+                auto_update_enabled: Some(false),
+                ..ContributedHeartbeatAck::default()
+            },
+        );
+        assert!(!cb_state.effective_auto_update_enabled());
+        let persisted_off = load_contributed_credentials(&state_path).unwrap();
+        assert!(!persisted_off.auto_update_enabled);
+
+        // 4. Contributed Mode WITH `--no-auto-update` / `RELAY_AUTO_UPDATE=false` (`local_auto_update_locked_off = true`):
+        //    clamps `auto_update_enabled = false`, reports `"local_auto_update_locked_off": true` on `/healthz`,
+        //    and strictly IGNORES Cloud heartbeat ACK `auto_update_enabled: Some(true)`!
+        let locked_state = RelayState::new(RelayConfig {
+            contributed: Some(parsed_contrib),
+            local_auto_update_locked_off: true,
+            state_file_path: Some(state_path.clone()),
+            ..RelayConfig::default()
+        });
+        assert!(!locked_state.effective_auto_update_enabled());
+        apply_contributed_heartbeat_ack(
+            &locked_state,
+            ContributedHeartbeatAck {
+                auto_update_enabled: Some(true),
+                ..ContributedHeartbeatAck::default()
+            },
+        );
+        assert!(
+            !locked_state.effective_auto_update_enabled(),
+            "local_auto_update_locked_off must ignore Cloud heartbeat auto_update_enabled=true"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = build_router(Arc::clone(&locked_state));
+        let srv = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let (st_hz, hz_body) = http_request(port, "GET", "/v1/healthz", None).await;
+        assert_eq!(st_hz, 200);
+        let hz: serde_json::Value = serde_json::from_str(&hz_body).unwrap();
+        assert_eq!(hz["mode"], "community_contributed");
+        assert_eq!(hz["auto_update_enabled"], false);
+        assert_eq!(hz["local_auto_update_locked_off"], true);
+        assert_eq!(hz["version"], relay_build_version());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

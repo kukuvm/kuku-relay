@@ -4,10 +4,11 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use kuku_relay::{
-    ContributedRelayConfig, PROTOCOL_VERSION, RelayConfig, RelayState, bind_random_high_port_sync,
-    bind_tuned_addr_str_sync, bind_tuned_udp_socket, build_router, detect_primary_local_ip,
-    enroll_contributed_node, generate_access_key, generate_ed25519_keypair,
-    load_contributed_credentials, save_contributed_credentials, serve_dual_mode_listener,
+    ContributedRelayConfig, PROTOCOL_VERSION, RelayConfig, RelayState, StartupUpdateAction,
+    bind_random_high_port_sync, bind_tuned_addr_str_sync, bind_tuned_udp_socket, build_router,
+    detect_primary_local_ip, enroll_contributed_node, evaluate_startup_pending_update,
+    generate_access_key, generate_ed25519_keypair, load_contributed_credentials,
+    relay_build_version, save_contributed_credentials, serve_dual_mode_listener,
     spawn_contributed_cloud_workers, spawn_udp_relay, validate_access_key,
 };
 
@@ -27,6 +28,96 @@ fn non_empty_env(name: &str) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
+}
+
+fn parse_bool_token(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AutoUpdateCliPolicy {
+    local_locked_off: bool,
+    explicit_enable: bool,
+}
+
+fn resolve_auto_update_policy<F>(
+    args: &[String],
+    get_env: F,
+) -> Result<AutoUpdateCliPolicy, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut cli_no = false;
+    let mut cli_auto: Option<bool> = None;
+    let mut idx = 1usize;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--no-auto-update" {
+            cli_no = true;
+            idx += 1;
+            continue;
+        }
+        if let Some(val_str) = arg.strip_prefix("--auto-update=") {
+            let parsed = parse_bool_token(val_str).ok_or_else(|| {
+                format!("invalid --auto-update value '{val_str}' (expected true|false|1|0)")
+            })?;
+            cli_auto = Some(parsed);
+            idx += 1;
+            continue;
+        }
+        if arg == "--auto-update" {
+            if let Some(next) = args.get(idx + 1).map(String::as_str)
+                && !next.starts_with('-')
+            {
+                let parsed = parse_bool_token(next).ok_or_else(|| {
+                    format!("invalid --auto-update value '{next}' (expected true|false|1|0)")
+                })?;
+                cli_auto = Some(parsed);
+                idx += 2;
+                continue;
+            }
+            cli_auto = Some(true);
+            idx += 1;
+            continue;
+        }
+        idx += 1;
+    }
+
+    if cli_no && cli_auto == Some(true) {
+        return Err("--no-auto-update and --auto-update=true cannot be used together".into());
+    }
+
+    let resolved = if cli_no || cli_auto == Some(false) {
+        Some(false)
+    } else if cli_auto == Some(true) {
+        Some(true)
+    } else if let Some(env_raw) = get_env("RELAY_AUTO_UPDATE") {
+        let parsed = parse_bool_token(&env_raw).ok_or_else(|| {
+            format!("invalid RELAY_AUTO_UPDATE='{env_raw}' (expected true|false|1|0)")
+        })?;
+        Some(parsed)
+    } else {
+        None
+    };
+
+    Ok(match resolved {
+        Some(false) => AutoUpdateCliPolicy {
+            local_locked_off: true,
+            explicit_enable: false,
+        },
+        Some(true) => AutoUpdateCliPolicy {
+            local_locked_off: false,
+            explicit_enable: true,
+        },
+        None => AutoUpdateCliPolicy {
+            local_locked_off: false,
+            explicit_enable: false,
+        },
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,7 +279,7 @@ fn print_startup_banner(
 
     println!();
     println!("========================================================================");
-    println!("  KuKu Relay v{} - Ready", env!("CARGO_PKG_VERSION"));
+    println!("  KuKu Relay v{} - Ready", relay_build_version());
     println!("========================================================================");
     println!();
     println!(
@@ -227,8 +318,11 @@ fn print_contributed_startup_banner(
     public_port_override: Option<u16>,
     contrib: &ContributedRelayConfig,
     max_sessions: usize,
-    tls_enabled: bool,
+    state: &RelayState,
 ) {
+    let tls_enabled = state.is_tls_enabled();
+    let auto_update_enabled = state.effective_auto_update_enabled();
+    let local_locked_off = state.local_auto_update_locked_off;
     let listen_port = bind_addr.port();
     let external_port = public_port_override.filter(|&p| p > 0).unwrap_or(listen_port);
     let display_ip = match public_host.trim() {
@@ -241,17 +335,24 @@ fn print_contributed_startup_banner(
     } else {
         max_sessions.to_string()
     };
+    let auto_update_label = if local_locked_off {
+        "Disabled (Locked OFF locally via --no-auto-update / RELAY_AUTO_UPDATE=false)"
+    } else if auto_update_enabled {
+        "Enabled (Dual-Ed25519 Signed + Session-Aware Drain)"
+    } else {
+        "Disabled (Toggled OFF by Node Owner)"
+    };
 
     println!();
     println!("========================================================================");
     println!(
         "  KuKu Relay v{} - Community Contributed Pool Ready",
-        env!("CARGO_PKG_VERSION")
+        relay_build_version()
     );
     println!("========================================================================");
     println!();
     println!("  Mode            : Open-Source Community Contributed Node");
-    println!("  Auto-Update     : Permanently Disabled (Zero Self-Update Code)");
+    println!("  Auto-Update     : {auto_update_label}");
     println!("  Node ID         : {}", contrib.node_id);
     println!("  Listen Address  : {bind_addr} (Public: {display_ip}:{external_port})");
     println!(
@@ -300,6 +401,10 @@ where
         heartbeat_token,
         listen_port: default_port,
         max_bandwidth_mbps,
+        auto_update_enabled: true,
+        blacklisted_update_sha256: Vec::new(),
+        pending_update: None,
+        last_update_status: None,
     })
 }
 
@@ -318,6 +423,8 @@ async fn main() {
                --enroll-token <TOKEN>   Single-use KuKu Cloud enrollment token (or KUKU_ENROLL_TOKEN / KUKU_ENROLLMENT_TOKEN)\n  \
                --cloud-url <URL>        Control plane URL for --enroll-token (or KUKU_CLOUD_URL / KUKU_CLOUD_BASE_URL)\n  \
                --state-file <PATH>      Credentials persistence path for Contributed Mode (or RELAY_STATE_FILE)\n  \
+               --auto-update[=BOOL]     Enable/disable Contributed Mode dual-signed auto-update (or RELAY_AUTO_UPDATE=true|false)\n  \
+               --no-auto-update         Lock auto-update OFF locally (ignores Cloud heartbeat auto-update toggle)\n  \
                --public-ip <HOST>       Public IP or domain displayed in connection summary (or RELAY_PUBLIC_IP)\n  \
                --pubkey <HEX>           Optional 64-hex Ed25519 public key fingerprint (or KUKU_RELAY_PUBKEY)\n  \
                --max-sessions <N>       Optional concurrent session ceiling (0 = unlimited, default: 0)\n  \
@@ -331,7 +438,7 @@ async fn main() {
         return;
     }
     if has_flag(&args, "--version") || has_flag(&args, "-V") {
-        println!("kuku-relay {}", env!("CARGO_PKG_VERSION"));
+        println!("kuku-relay {}", relay_build_version());
         return;
     }
     if has_flag(&args, "--keygen") {
@@ -363,6 +470,11 @@ async fn main() {
         .and_then(|s| s.parse::<u16>().ok())
         .filter(|&p| p > 0);
 
+    let auto_update_policy = resolve_auto_update_policy(&args, non_empty_env).unwrap_or_else(|e| {
+        eprintln!("FATAL: {e}");
+        std::process::exit(1);
+    });
+
     let mode_plan =
         resolve_startup_mode(&args, non_empty_env, Path::new("./kuku-relay-contributed.json"))
             .unwrap_or_else(|e| {
@@ -370,7 +482,7 @@ async fn main() {
                 std::process::exit(1);
             });
 
-    let saved_contrib = if mode_plan.force_self_hosted || mode_plan.force_fresh_enroll {
+    let mut saved_contrib = if mode_plan.force_self_hosted || mode_plan.force_fresh_enroll {
         None
     } else {
         mode_plan
@@ -378,6 +490,42 @@ async fn main() {
             .as_deref()
             .and_then(load_contributed_credentials)
     };
+
+    // 2-Strike Startup Self-Heal for Community Contributed Mode updates before binding listeners.
+    if let Some(ref mut contrib) = saved_contrib
+        && let Ok(raw_exe) = std::env::current_exe()
+    {
+        let target_exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
+        match evaluate_startup_pending_update(contrib, relay_build_version(), &target_exe) {
+            Ok((action, mutated)) => {
+                if mutated
+                    && let Some(ref sf) = mode_plan.state_file_opt
+                    && let Err(e) = save_contributed_credentials(sf, contrib)
+                {
+                    eprintln!(
+                        "WARN: failed to persist update-guard state to {}: {e}",
+                        sf.display()
+                    );
+                }
+                if let StartupUpdateAction::RolledBackAndExit {
+                    failed_version,
+                    failed_sha256,
+                } = action
+                {
+                    eprintln!(
+                        "WARN: kuku-relay v{failed_version} (sha256={failed_sha256}) failed 2 startup attempts; rolled back to .prev binary and exiting 0 for supervisor respawn."
+                    );
+                    std::process::exit(0);
+                }
+            }
+            Err(e) => {
+                eprintln!("WARN: startup pending-update check warning: {e}");
+                if let Some(ref sf) = mode_plan.state_file_opt {
+                    let _ = save_contributed_credentials(sf, contrib);
+                }
+            }
+        }
+    }
 
     let effective_port = explicit_port.or_else(|| {
         saved_contrib
@@ -428,7 +576,7 @@ async fn main() {
         .or_else(|| non_empty_env("RELAY_PUBLIC_IP"))
         .unwrap_or_default();
 
-    let contributed_cfg_opt = if mode_plan.force_self_hosted {
+    let mut contributed_cfg_opt = if mode_plan.force_self_hosted {
         None
     } else if let Some(saved) = saved_contrib {
         Some(saved)
@@ -443,7 +591,7 @@ async fn main() {
         } else {
             public_ip.trim().to_owned()
         };
-        let enrolled = enroll_contributed_node(
+        let mut enrolled = enroll_contributed_node(
             &mode_plan.cloud_url,
             enroll_token,
             &detected_ip,
@@ -454,6 +602,9 @@ async fn main() {
             eprintln!("FATAL: community relay enrollment failed: {e}");
             std::process::exit(1);
         });
+        if auto_update_policy.local_locked_off {
+            enrolled.auto_update_enabled = false;
+        }
         if let Some(ref sf) = mode_plan.state_file_opt
             && let Err(e) = save_contributed_credentials(sf, &enrolled)
         {
@@ -466,6 +617,17 @@ async fn main() {
     } else {
         None
     };
+
+    if let Some(ref mut contrib) = contributed_cfg_opt
+        && auto_update_policy.explicit_enable
+        && !auto_update_policy.local_locked_off
+        && !contrib.auto_update_enabled
+    {
+        contrib.auto_update_enabled = true;
+        if let Some(ref sf) = mode_plan.state_file_opt {
+            let _ = save_contributed_credentials(sf, contrib);
+        }
+    }
 
     let access_key_opt = if contributed_cfg_opt.is_some() {
         None
@@ -490,6 +652,12 @@ async fn main() {
         max_sessions,
         trust_proxy,
         contributed: contributed_cfg_opt.clone(),
+        local_auto_update_locked_off: auto_update_policy.local_locked_off,
+        state_file_path: if contributed_cfg_opt.is_some() {
+            mode_plan.state_file_opt.clone()
+        } else {
+            None
+        },
     })
     .unwrap_or_else(|e| {
         eprintln!("FATAL: {e}");
@@ -530,6 +698,11 @@ async fn main() {
 
     if contributed_cfg_opt.is_some() {
         spawn_contributed_cloud_workers(std::sync::Arc::clone(&state), local_addr.port());
+        let heal_state = std::sync::Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            heal_state.mark_pending_update_healthy();
+        });
     }
 
     let (udp_stop_tx, udp_stop_rx) = tokio::sync::watch::channel(false);
@@ -547,7 +720,7 @@ async fn main() {
             public_port_override,
             contrib,
             max_sessions,
-            tls_enabled,
+            &state,
         );
     } else if let Some(ref access_key) = access_key_opt {
         print_startup_banner(
@@ -561,8 +734,14 @@ async fn main() {
         );
     }
 
+    let exit_state = std::sync::Arc::clone(&state);
     serve_dual_mode_listener(listener, state, app, async move {
-        shutdown_signal().await;
+        tokio::select! {
+            _ = shutdown_signal() => {}
+            _ = exit_state.wait_for_update_exit() => {
+                eprintln!("kuku-relay exiting cleanly (code 0) to activate staged update...");
+            }
+        }
         let _ = udp_stop_tx.send(true);
     })
     .await
@@ -693,6 +872,63 @@ mod tests {
         assert_eq!(
             plan.state_file_opt.as_deref(),
             Some(Path::new("./kuku-relay-contributed.json"))
+        );
+    }
+
+    #[test]
+    fn auto_update_cli_and_env_sovereignty_flags_parse_cleanly() {
+        // Default: neither locked off nor forced on (defers to mode default: false in self-hosted, true in contributed)
+        let def_pol = resolve_auto_update_policy(&vec_args(&["kuku-relay"]), |_| None).unwrap();
+        assert!(!def_pol.local_locked_off);
+        assert!(!def_pol.explicit_enable);
+
+        // --no-auto-update locks off even if RELAY_AUTO_UPDATE=true is in env
+        let mut env_true = HashMap::new();
+        env_true.insert("RELAY_AUTO_UPDATE".to_owned(), "true".to_owned());
+        let cli_no = resolve_auto_update_policy(
+            &vec_args(&["kuku-relay", "--no-auto-update"]),
+            |k| env_true.get(k).cloned(),
+        )
+        .unwrap();
+        assert!(cli_no.local_locked_off);
+        assert!(!cli_no.explicit_enable);
+
+        // --auto-update=false and --auto-update false also lock off
+        let cli_eq_false = resolve_auto_update_policy(
+            &vec_args(&["kuku-relay", "--auto-update=false"]),
+            |_| None,
+        )
+        .unwrap();
+        assert!(cli_eq_false.local_locked_off);
+        let cli_sp_zero = resolve_auto_update_policy(
+            &vec_args(&["kuku-relay", "--auto-update", "0"]),
+            |_| None,
+        )
+        .unwrap();
+        assert!(cli_sp_zero.local_locked_off);
+
+        // RELAY_AUTO_UPDATE=false / 0 locks off when no CLI flag overrides it
+        let mut env_false = HashMap::new();
+        env_false.insert("RELAY_AUTO_UPDATE".to_owned(), "false".to_owned());
+        let env_pol =
+            resolve_auto_update_policy(&vec_args(&["kuku-relay"]), |k| env_false.get(k).cloned())
+                .unwrap();
+        assert!(env_pol.local_locked_off);
+
+        // --auto-update / --auto-update=true explicitly enables
+        let cli_on =
+            resolve_auto_update_policy(&vec_args(&["kuku-relay", "--auto-update"]), |_| None)
+                .unwrap();
+        assert!(!cli_on.local_locked_off);
+        assert!(cli_on.explicit_enable);
+
+        // Conflicting --no-auto-update and --auto-update=true fails fast
+        assert!(
+            resolve_auto_update_policy(
+                &vec_args(&["kuku-relay", "--no-auto-update", "--auto-update=true"]),
+                |_| None,
+            )
+            .is_err()
         );
     }
 }

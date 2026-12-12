@@ -389,7 +389,7 @@ fn encode_control_frame(kind: u8) -> Bytes {
     Bytes::from(v)
 }
 
-fn decode_uplink_frames(raw: &[u8]) -> Result<Vec<Message>, &'static str> {
+pub(crate) fn decode_uplink_frames(raw: &[u8]) -> Result<Vec<Message>, &'static str> {
     let mut pos = 0usize;
     let mut out = Vec::new();
     while pos < raw.len() {
@@ -414,13 +414,13 @@ fn decode_uplink_frames(raw: &[u8]) -> Result<Vec<Message>, &'static str> {
         pos += len;
         match kind {
             KIND_KEEPALIVE => {}
-            KIND_BINARY => out.push(Message::Binary(Bytes::copy_from_slice(slice))),
+            KIND_BINARY | 0x10..=0x7F => out.push(Message::Binary(Bytes::copy_from_slice(slice))),
             KIND_TEXT => {
                 let s = std::str::from_utf8(slice).map_err(|_| "invalid UTF-8 in text frame")?;
                 out.push(Message::Text(s.to_owned().into()));
             }
+            0x03..=0x0F | 0x80..=0xFE => {}
             KIND_EOF => out.push(Message::Close(None)),
-            _ => return Err("unknown KRP-HTTP frame kind"),
         }
     }
     Ok(out)
@@ -573,6 +573,13 @@ async fn get_or_attach_http_tunnel(
         }
         (state.expected_key.clone(), 0)
     };
+
+    if is_substream && !state.try_register_substream(base_sid, clean_sid) {
+        return Err(boxed_json_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "maximum substream limit (32) exceeded for primary session",
+        ));
+    }
 
     if !is_substream
         && state.max_sessions > 0
